@@ -152,12 +152,15 @@ fn start_recording(app: tauri::AppHandle, state: State<AppState>, folder: Option
     });
 
     *recording = Some(ActiveRecording { recording: new_recording, live });
+    // so anything heavy (like Pro's lecture naming) can stay out of the way during class
+    let _ = app.emit("recording-changed", true);
     Ok(path.display().to_string())
 }
 
 #[tauri::command]
-async fn stop_recording(state: State<'_, AppState>) -> Result<StoppedRecording, String> {
+async fn stop_recording(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<StoppedRecording, String> {
     let active = state.recording.lock().unwrap().take().ok_or("Not recording")?;
+    let _ = app.emit("recording-changed", false);
 
     // finishing the last minute of transcription takes a few seconds, so do it off the main thread
     let (path, marks, lines) = tauri::async_runtime::spawn_blocking(move || {
@@ -176,6 +179,7 @@ async fn stop_recording(state: State<'_, AppState>) -> Result<StoppedRecording, 
         Some(lines) => {
             let transcript = make_transcript(&path, None, lines, &marks);
             save_transcript(&path, &transcript)?;
+            let _ = app.emit("lecture-transcribed", path.display().to_string());
             Some(transcript)
         }
         None => None,
@@ -304,6 +308,7 @@ async fn transcribe(app: tauri::AppHandle, path: String, marks: Vec<u64>) -> Res
     let transcript = make_transcript(&lecture_file(&app, &path)?, None, lines, &marks);
 
     save_transcript(&lecture_file(&app, &path)?, &transcript)?;
+    let _ = app.emit("lecture-transcribed", &path);
     Ok(transcript)
 }
 
@@ -341,6 +346,7 @@ async fn retranscribe(app: tauri::AppHandle, path: String) -> Result<Transcript,
 
     let transcript = make_transcript(&wav_path, title, lines, &marks);
     save_transcript(&wav_path, &transcript)?;
+    let _ = app.emit("lecture-transcribed", &path);
     Ok(transcript)
 }
 
