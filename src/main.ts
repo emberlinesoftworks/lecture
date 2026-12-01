@@ -1352,6 +1352,7 @@ async function refreshLectureList() {
     invoke<Place[]>("list_places"),
   ]);
   places = allPlaces;
+  await loadNameSuggestions(lectures);
   updateRecordInto();
   lectureList.replaceChildren();
 
@@ -1367,6 +1368,328 @@ async function refreshLectureList() {
   sidebarEmpty.hidden = lectures.length > 0 || places.length > 0 || !searchResults.hidden;
   highlightOpenLecture();
 }
+
+// --- suggested names (Lecture Pro) ---
+// after a lecture is transcribed, Pro reads it and suggests a name. it shows under the lecture
+// in the list and under its title, until you use it or dismiss it. you can also ask for one
+// with Suggest a name. none of this shows in the free app: it only turns on when Pro answers
+
+// undefined until we've asked once, then whether this is Lecture Pro
+let proNames: boolean | undefined;
+// path → suggested name, only the ones worth showing
+let nameSuggestions: Record<string, string> = {};
+// path → what it's doing with that lecture: how far it's read, or why it's waiting
+const namingNow = new Map<string, number | string>();
+// lectures you asked for a name, so it can tell you if it couldn't
+const askedForName = new Set<string>();
+// why it couldn't, shown for a few seconds where the suggestion would have been
+const nameNotes = new Map<string, string>();
+
+function noteAboutName(path: string, note: string) {
+  nameNotes.set(path, note);
+  showNameState(path);
+  setTimeout(() => {
+    if (nameNotes.get(path) !== note) return;
+    nameNotes.delete(path);
+    showNameState(path);
+  }, 8000);
+}
+
+// what Pro says when you ask, and when it has to stop partway
+const waitingFor: Record<string, string> = {
+  "after-class": "Will suggest a name after class",
+  "after-transcribing": "Will suggest a name when transcribing is done",
+  "after-others": "Will suggest a name next",
+  paused: "Paused, will finish when your Mac is free",
+};
+
+const suggestNameButton = document.querySelector<HTMLButtonElement>("#suggest-name")!;
+const titleSuggestion = document.querySelector<HTMLElement>("#title-suggestion")!;
+
+async function loadNameSuggestions(lectures: LectureSummary[]) {
+  if (proNames === false) return;
+  try {
+    nameSuggestions = await invoke<Record<string, string>>("plugin:lecture-pro|name_suggestions", {
+      lectures: lectures.map((lecture) => ({ path: lecture.path, title: lecture.title })),
+    });
+    proNames = true;
+  } catch (error) {
+    // the free app doesn't have Pro to ask ("plugin lecture-pro not found"). anything else is
+    // Pro having a bad moment, so the list goes without suggestions this time and asks again
+    if (proNames === undefined && /not found/i.test(String(error))) proNames = false;
+    nameSuggestions = {};
+  }
+  showTitleSuggestion();
+}
+
+function namingText(state: number | string) {
+  if (typeof state === "string") return waitingFor[state] ?? "Will suggest a name soon";
+  return state > 0 ? `Suggesting a name… ${Math.round(state * 100)}%` : "Suggesting a name…";
+}
+
+// "Suggesting a name…", or the suggestion with buttons to use or dismiss it.
+// none if there's nothing to show
+function buildNameSuggestion(path: string) {
+  const state = namingNow.get(path);
+  const suggested = nameSuggestions[path];
+  const note = nameNotes.get(path);
+  if (state === undefined && suggested === undefined && note === undefined) return null;
+
+  const line = document.createElement("div");
+  line.className = "name-suggestion";
+  line.dataset.path = path;
+
+  if (state === undefined && suggested === undefined && note !== undefined) {
+    line.classList.add("naming");
+    line.textContent = note;
+    return line;
+  }
+
+  if (state !== undefined) {
+    line.classList.add("naming");
+    const dot = document.createElement("span");
+    dot.className = "naming-dot";
+    dot.setAttribute("aria-hidden", "true");
+    const words = document.createElement("span");
+    words.textContent = namingText(state);
+    line.append(dot, words);
+    return line;
+  }
+
+  const label = document.createElement("span");
+  label.className = "suggested-name";
+  label.textContent = suggested;
+  label.title = `Suggested name: ${suggested}`;
+
+  const use = iconButton(icons.check, `Use the name ${suggested}`);
+  use.classList.add("use-name");
+  use.addEventListener("click", () => useSuggestedName(path, suggested));
+  const dismiss = iconButton(icons.cross, "Dismiss this name");
+  dismiss.addEventListener("click", async () => {
+    await forgetNameSuggestion(path);
+    showNameState(path);
+  });
+
+  line.append(label, use, dismiss);
+  return line;
+}
+
+// redraws just what's about that one lecture (its line in the list, its ✦ button, and the
+// title if it's open), so a rename you're typing or the scroll position isn't disturbed
+function showNameState(path: string) {
+  for (const row of lectureList.querySelectorAll<HTMLElement>(".lecture-item, .lecture-row")) {
+    if (row.dataset.path !== path) continue;
+    // in the normal list the line goes under the lecture's button, in edit mode under its name
+    const holder = row.classList.contains("lecture-row") ? row.querySelector<HTMLElement>(".edit-text") : row.parentElement;
+    if (!holder) continue;
+    holder.querySelector(".name-suggestion")?.remove();
+    const line = buildNameSuggestion(path);
+    if (line) holder.append(line);
+    const spark = row.querySelector<HTMLButtonElement>(".suggest-button");
+    if (spark) showSparkState(spark, path);
+  }
+  if (path === currentPath) showTitleSuggestion();
+}
+
+function showSparkState(spark: HTMLButtonElement, path: string) {
+  const working = namingNow.has(path);
+  spark.disabled = working;
+  spark.classList.toggle("working", working);
+}
+
+// under the open lecture's title, and the Suggest a name button next to Transcribe again
+function showTitleSuggestion() {
+  suggestNameButton.hidden = !proNames || !currentPath;
+  titleSuggestion.replaceChildren();
+  if (!proNames || !currentPath) return;
+  const working = namingNow.has(currentPath);
+  suggestNameButton.disabled = working;
+  suggestNameButton.textContent = working ? "Suggesting…" : "Suggest a name";
+  const line = buildNameSuggestion(currentPath);
+  if (line) titleSuggestion.append(line);
+}
+
+async function useSuggestedName(path: string, name: string) {
+  try {
+    await invoke("rename_lecture", { path, title: name });
+    await forgetNameSuggestion(path);
+    if (currentPath === path) showLectureName(name);
+    await refreshLectureList();
+  } catch (error) {
+    statusText.textContent = String(error);
+  }
+}
+
+async function forgetNameSuggestion(path: string) {
+  delete nameSuggestions[path];
+  if (!proNames) return;
+  try {
+    await invoke("plugin:lecture-pro|forget_name", { path });
+  } catch {
+    // it'd just show up again next time, nothing lost
+  }
+}
+
+async function askForSuggestedName(path: string) {
+  nameNotes.delete(path);
+  // shows it's working right away, before Pro even answers
+  namingNow.set(path, 0);
+  showNameState(path);
+  try {
+    const when = await invoke<string>("plugin:lecture-pro|suggest_name", { path });
+    askedForName.add(path);
+    // it may have already started (and sent progress) by the time this answer arrives
+    if (when !== "now" && namingNow.get(path) === 0) namingNow.set(path, when);
+  } catch (error) {
+    namingNow.delete(path);
+    noteAboutName(path, String(error));
+  }
+  showNameState(path);
+}
+
+suggestNameButton.addEventListener("click", () => {
+  if (currentPath) askForSuggestedName(currentPath);
+});
+
+listen<[string, number]>("naming-progress", (event) => {
+  if (!proNames) return;
+  const [path, progress] = event.payload;
+  namingNow.set(path, progress);
+  showNameState(path);
+});
+
+listen<[string, string]>("naming-waiting", (event) => {
+  if (!proNames) return;
+  const [path, why] = event.payload;
+  namingNow.set(path, why);
+  showNameState(path);
+});
+
+listen<[string, string]>("name-suggested", (event) => {
+  if (!proNames) return;
+  const [path, name] = event.payload;
+  namingNow.delete(path);
+  askedForName.delete(path);
+  nameSuggestions[path] = name;
+  showNameState(path);
+});
+
+listen<[string, string]>("naming-stopped", (event) => {
+  if (!proNames) return;
+  const [path, why] = event.payload;
+  namingNow.delete(path);
+  // it only says why if you asked. lectures it skips on its own (you already named it,
+  // nothing was said) don't need a message
+  if (askedForName.delete(path)) {
+    noteAboutName(path, why);
+  } else {
+    showNameState(path);
+  }
+});
+
+// the language model lecture names need, on the Speech model screen (not on the first
+// launch, one download is plenty to start with)
+const languageModel = document.querySelector<HTMLElement>("#language-model")!;
+const languageModelNote = document.querySelector<HTMLElement>("#language-model-note")!;
+const languageModelTrack = document.querySelector<HTMLElement>("#language-model-track")!;
+const languageModelFill = document.querySelector<HTMLElement>("#language-model-fill")!;
+const languageModelButton = document.querySelector<HTMLButtonElement>("#language-model-button")!;
+const ABOUT_NAMES = "Suggests a name for each lecture after it's transcribed, right on your Mac.";
+let languageModelState: "missing" | "downloading" | "ready" = "missing";
+const removeModelDialog = document.querySelector<HTMLDialogElement>("#remove-model-dialog")!;
+
+// asks first, since getting it back is another 3 GB download. Cancel is the default
+function sureToRemove() {
+  return new Promise<boolean>((resolve) => {
+    const answer = (remove: boolean) => {
+      removeModelDialog.removeEventListener("click", clicked);
+      removeModelDialog.removeEventListener("cancel", cancelled);
+      removeModelDialog.close();
+      resolve(remove);
+    };
+    const clicked = (event: MouseEvent) => {
+      const choice = (event.target as HTMLElement).closest<HTMLElement>("[data-choice]")?.dataset.choice;
+      if (choice) answer(choice === "remove");
+    };
+    // Escape
+    const cancelled = (event: Event) => {
+      event.preventDefault();
+      answer(false);
+    };
+    removeModelDialog.addEventListener("click", clicked);
+    removeModelDialog.addEventListener("cancel", cancelled);
+    removeModelDialog.showModal();
+    removeModelDialog.querySelector<HTMLButtonElement>('[data-choice="cancel"]')!.focus();
+  });
+}
+
+type LanguageModelStatus = { downloaded: boolean; downloading: boolean };
+
+async function showLanguageModel(firstLaunch: boolean) {
+  languageModel.hidden = true;
+  if (!proNames || firstLaunch) return;
+  try {
+    const status = await invoke<LanguageModelStatus>("plugin:lecture-pro|language_model_status");
+    drawLanguageModel(status.downloading ? "downloading" : status.downloaded ? "ready" : "missing");
+    languageModel.hidden = false;
+  } catch {
+    // leave it hidden, nothing to offer
+  }
+}
+
+function drawLanguageModel(state: typeof languageModelState, note?: string) {
+  languageModelState = state;
+  languageModelTrack.hidden = state !== "downloading";
+  if (state !== "downloading") languageModelFill.style.width = "0%";
+  if (state === "downloading") {
+    languageModelButton.textContent = "Stop";
+    languageModelNote.textContent = note ?? "Downloading…";
+  } else if (state === "ready") {
+    languageModelButton.textContent = "Remove";
+    languageModelNote.textContent = note ?? `${ABOUT_NAMES} Downloaded (3 GB).`;
+  } else {
+    languageModelButton.textContent = "Download";
+    languageModelNote.textContent = note ?? `${ABOUT_NAMES} A one-time 3 GB download.`;
+  }
+}
+
+languageModelButton.addEventListener("click", async () => {
+  if (languageModelState === "downloading") {
+    await invoke("plugin:lecture-pro|stop_language_model_download").catch(() => {});
+    return;
+  }
+  if (languageModelState === "ready") {
+    if (!(await sureToRemove())) return;
+    try {
+      await invoke("plugin:lecture-pro|remove_language_model");
+      drawLanguageModel("missing", `${ABOUT_NAMES} Removed. Download it again any time.`);
+    } catch (error) {
+      setupError.textContent = String(error);
+    }
+    return;
+  }
+  drawLanguageModel("downloading");
+  setupError.textContent = "";
+  try {
+    await invoke("plugin:lecture-pro|download_language_model");
+    drawLanguageModel("ready", `${ABOUT_NAMES} Downloaded. New lectures get a name suggestion after they're transcribed.`);
+  } catch (error) {
+    // right in the box, where you're already looking
+    const stopped = String(error) === "Stopped";
+    drawLanguageModel("missing", stopped ? `${ABOUT_NAMES} Stopped. Download it whenever you like.` : `Didn't download: ${error}`);
+  }
+});
+
+listen<[number, number]>("language-model-progress", (event) => {
+  if (languageModelState !== "downloading") return;
+  const [done, total] = event.payload;
+  if (total > 0) {
+    languageModelFill.style.width = `${Math.min(100, (done / total) * 100).toFixed(1)}%`;
+    languageModelNote.textContent = `Downloading… ${formatSize(done)} of ${formatSize(total)}`;
+  } else {
+    languageModelNote.textContent = `Downloading… ${formatSize(done)}`;
+  }
+});
 
 // --- organizing the list: courses, folders, names, moving and deleting ---
 // both are real folders in Documents/Lecture, so Finder shows the same thing.
@@ -1397,8 +1720,7 @@ function placeLabel(path: string) {
   return path.split("/").join(" › ");
 }
 
-// what a lecture is called until you name it.
-// TODO: have the on-device language model name it from the transcript once that's in (v0.5)
+// what a lecture is called until you name it (Lecture Pro can suggest one, see suggested names)
 const UNTITLED = "Untitled lecture";
 
 function lectureName(lecture: LectureSummary) {
@@ -1407,6 +1729,7 @@ function lectureName(lecture: LectureSummary) {
 
 function showLectureName(title: string | null | undefined) {
   lectureTitle.textContent = title || UNTITLED;
+  showTitleSuggestion();
 }
 
 // "Mon, Nov 16, 11:06 AM · 47:38 · 3 marks"
@@ -1433,6 +1756,9 @@ const icons = {
   words: svgIcon('<path d="M4 5.5h9M4 10h12M4 14.5h7" /><circle cx="15.5" cy="5.5" r="1.5" /><circle cx="13.5" cy="14.5" r="1.5" />'),
   newFolder: svgIcon('<path d="M3 6.5V15h14V7.5H9.5L8 5.5H3z" /><path d="M10 9.5v4M8 11.5h4" />'),
   trash: svgIcon('<path d="M4.5 6h11M8 6V4.5h4V6M6 6l.7 9.5h6.6L14 6" />'),
+  spark: svgIcon('<path d="M10 3.5l1.6 4.9 4.9 1.6-4.9 1.6L10 16.5l-1.6-4.9L3.5 10l4.9-1.6z" />'),
+  check: svgIcon('<path d="M4.5 10.5l3.5 3.5 7.5-8" />'),
+  cross: svgIcon('<path d="M5.5 5.5l9 9M14.5 5.5l-9 9" />'),
 };
 
 function iconButton(icon: string, label: string) {
@@ -1468,6 +1794,8 @@ function buildLecture(lecture: LectureSummary) {
   button.append(details);
   button.addEventListener("click", () => openLecture(lecture.path));
   item.append(button);
+  const suggestion = buildNameSuggestion(lecture.path);
+  if (suggestion) item.append(suggestion);
   return item;
 }
 
@@ -1499,6 +1827,8 @@ function buildEditableLecture(lecture: LectureSummary) {
     editInPlace(title, lecture.title ?? "", "Name this lecture", async (newTitle) => {
       await invoke("rename_lecture", { path: lecture.path, title: newTitle });
       if (currentPath === lecture.path) showLectureName(newTitle);
+      // you named it yourself, so a suggestion would only be in the way
+      await forgetNameSuggestion(lecture.path);
     });
   });
 
@@ -1537,7 +1867,17 @@ function buildEditableLecture(lecture: LectureSummary) {
 
   const actions = document.createElement("div");
   actions.className = "row-actions";
-  actions.append(rename, addToButton, remove);
+  actions.append(rename);
+  if (proNames) {
+    const suggest = iconButton(icons.spark, `Suggest a name for ${name}`);
+    suggest.classList.add("suggest-button");
+    showSparkState(suggest, lecture.path);
+    suggest.addEventListener("click", () => askForSuggestedName(lecture.path));
+    actions.append(suggest);
+    const suggestion = buildNameSuggestion(lecture.path);
+    if (suggestion) text.append(suggestion);
+  }
+  actions.append(addToButton, remove);
   item.append(grip, text, actions);
   return item;
 }
@@ -2093,6 +2433,7 @@ function forgetOpenLecture() {
   currentPath = "";
   segments = [];
   playback.hidden = true;
+  showTitleSuggestion();
 }
 
 exportButton.addEventListener("click", async () => {
@@ -2424,9 +2765,10 @@ let modelStatus: ModelStatus | undefined;
 let pickedModel: ModelChoice = "accurate";
 let downloading = false;
 
+// the way Finder counts (1 GB = 1,000,000,000 bytes), so sizes here match what you see there
 function formatSize(bytes: number) {
-  const megabytes = bytes / (1024 * 1024);
-  return megabytes >= 1000 ? `${(megabytes / 1024).toFixed(1)} GB` : `${Math.round(megabytes)} MB`;
+  const megabytes = bytes / 1_000_000;
+  return megabytes >= 1000 ? `${(megabytes / 1000).toFixed(1)} GB` : `${Math.round(megabytes)} MB`;
 }
 
 function isDownloaded(choice: ModelChoice) {
@@ -2458,6 +2800,7 @@ function showSetup(firstLaunch: boolean) {
   setupBackButton.hidden = firstLaunch;
   // a choice for later, not something to decide while setting up for the first time
   fullSpeed.hidden = firstLaunch;
+  showLanguageModel(firstLaunch);
   fullSpeedBox.checked = modelStatus?.full_speed ?? false;
   showWhatsPro();
   setupError.textContent = "";

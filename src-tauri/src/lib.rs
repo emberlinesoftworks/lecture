@@ -299,11 +299,14 @@ async fn transcribe(app: tauri::AppHandle, path: String, marks: Vec<u64>) -> Res
     // whisper takes a while, so run it off the main thread to keep the window responsive
     let wav_path = lecture_file(&app, &path)?;
     let progress_app = app.clone();
+    // like recording-changed, so anything heavy can wait until this is done
+    let _ = app.emit("file-transcribing", true);
     let lines = tauri::async_runtime::spawn_blocking(move || {
         transcribe_file(&progress_app, &model_path, &wav_path)
     })
-    .await
-    .map_err(|e| e.to_string())??;
+    .await;
+    let _ = app.emit("file-transcribing", false);
+    let lines = lines.map_err(|e| e.to_string())??;
 
     let transcript = make_transcript(&lecture_file(&app, &path)?, None, lines, &marks);
 
@@ -338,11 +341,13 @@ async fn retranscribe(app: tauri::AppHandle, path: String) -> Result<Transcript,
 
     let audio_path = wav_path.clone();
     let progress_app = app.clone();
+    let _ = app.emit("file-transcribing", true);
     let lines = tauri::async_runtime::spawn_blocking(move || {
         transcribe_file(&progress_app, &model_path, &audio_path)
     })
-        .await
-        .map_err(|e| e.to_string())??;
+    .await;
+    let _ = app.emit("file-transcribing", false);
+    let lines = lines.map_err(|e| e.to_string())??;
 
     let transcript = make_transcript(&wav_path, title, lines, &marks);
     save_transcript(&wav_path, &transcript)?;

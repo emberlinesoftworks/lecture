@@ -87,7 +87,7 @@
                 <span class="plan-badge">Free</span>
               </span>
               <span class="model-choice-about">Good transcripts, easy on battery and heat.</span>
-              <span class="model-choice-size">466 MB</span>
+              <span class="model-choice-size">488 MB</span>
             </button>
             <button class="model-choice" type="button" role="radio" aria-checked="true" data-choice="accurate">
               <span class="model-choice-top">
@@ -114,6 +114,18 @@
               <span class="full-speed-note">For imported videos and Transcribe again. Finishes faster, but your Mac will get pretty warm while it works. Recording in class always stays gentle.</span>
             </span>
           </label>
+
+          <div id="language-model" class="language-model" hidden>
+            <div class="language-model-words">
+              <span class="language-model-top">
+                <span class="full-speed-name">Lecture names</span>
+                <span class="plan-badge plan-badge-pro">Pro</span>
+              </span>
+              <span id="language-model-note" class="full-speed-note"></span>
+              <div id="language-model-track" class="download-track" hidden><div id="language-model-fill" class="download-fill"></div></div>
+            </div>
+            <button id="language-model-button" class="setup-back language-model-button" type="button">Download</button>
+          </div>
 
           <p id="setup-error" class="setup-error" role="alert"></p>
 
@@ -211,8 +223,10 @@
             <div class="lecture-heading">
               <h2 id="lecture-title" class="lecture-title"></h2>
               <p id="lecture-when" class="lecture-when"></p>
+              <div id="title-suggestion" class="title-suggestion"></div>
             </div>
             <div class="playback-actions">
+              <button id="suggest-name" class="export-button" type="button" title="Read the transcript and suggest a name for this lecture" hidden>Suggest a name</button>
               <button id="retranscribe" class="export-button" type="button" title="Run this lecture through the speech model again">Transcribe again</button>
               <button id="export" class="export-button" type="button">Export</button>
             </div>
@@ -268,6 +282,14 @@
         <button type="button" class="text-button" data-choice="skip">Skip</button>
         <button type="button" class="text-button" data-choice="again">Add it again</button>
         <button type="button" class="download-button" data-choice="open">Open it</button>
+      </div>
+    </dialog>
+    <dialog id="remove-model-dialog" class="ask-dialog" aria-labelledby="remove-model-title">
+      <h2 id="remove-model-title" class="ask-title">Remove Lecture names?</h2>
+      <p class="ask-detail">This deletes the 3 GB language model from your Mac. New lectures won't get a suggested name until you download it again.</p>
+      <div class="ask-buttons">
+        <button type="button" class="text-button" data-choice="cancel">Cancel</button>
+        <button type="button" class="download-button" data-choice="remove">Remove</button>
       </div>
     </dialog>
     <div id="drop-overlay" class="drop-overlay" hidden>
