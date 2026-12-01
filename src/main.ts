@@ -2432,9 +2432,20 @@ studyBack.addEventListener("click", () => {
   drawDecks();
 });
 
-// arrows go through the deck while you're studying
-lectureCards.addEventListener("keydown", (event) => {
-  if (event.key === "ArrowRight") {
+// while you're studying: space flips, left and right go through the deck. it works wherever
+// you last clicked on the page, the ‹ › buttons included (space would press them again
+// otherwise). typing in a box and other buttons, like All decks, are left alone
+document.addEventListener("keydown", (event) => {
+  if (page !== "cards" || !studying || event.metaKey || event.ctrlKey || event.altKey) return;
+  const flashcard = cardsBody.querySelector<HTMLButtonElement>(".flashcard");
+  if (!flashcard) return;
+  const target = event.target as HTMLElement;
+  if (target.closest("input, textarea, select")) return;
+  if (target.closest("button") && !cardsBody.contains(target)) return;
+  if (event.code === "Space") {
+    event.preventDefault();
+    if (!event.repeat) flashcard.click();
+  } else if (event.key === "ArrowRight") {
     event.preventDefault();
     goToCard(cardNumber + 1);
   } else if (event.key === "ArrowLeft") {

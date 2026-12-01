@@ -482,6 +482,12 @@ button {
   transform: rotateY(180deg);
 }
 
+/* no focus ring on the card: space and the arrows work from anywhere on the page, so it
+   only showed up after a key press and made the card look different than after a click */
+.flashcard:focus-visible {
+  outline: none;
+}
+
 .flashcard-face {
   display: flex;
   flex-direction: column;
@@ -501,8 +507,8 @@ button {
 }
 
 /* the answer side gets a touch of ember so you can tell which side you're on */
+/* same border as the question side, the orange "Answer" label is what tells them apart */
 .flashcard-face.back {
-  border-color: color-mix(in srgb, var(--accent-hot) 45%, var(--line));
   transform: rotateY(180deg);
 }
 
