@@ -3303,3 +3303,12 @@ body[data-page="lectures"].reviewing .playback {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* a number nobody said in class: on its own line under the point */
+.number-check {
+  display: block;
+  margin-top: 4px;
+  color: var(--accent-hot);
+  font-size: 13px;
+  font-weight: 450;
+}

@@ -263,6 +263,7 @@ function setPage(next: Page) {
   decksPage.hidden = next !== "cards";
   if (next === "cards") drawDecks();
   updateRecorderSize();
+  updateBackToPlaying();
 }
 
 for (const tab of pageTabs) {
@@ -365,6 +366,8 @@ function showTranscript(audioPath: string, transcript: Transcript) {
   drawLines(transcript);
   transcriptList.scrollTop = 0;
   following = true;
+  // a different lecture starts at the top, following along
+  updateBackToPlaying();
   lastHidden = -1;
   loadMath(audioPath);
   loadExamNotes(audioPath);
@@ -1228,8 +1231,9 @@ function followAgain() {
   updateBackToPlaying();
 }
 
+// only over the transcript: Notes and the other pages have nothing to scroll back to
 function updateBackToPlaying() {
-  backToPlaying.hidden = following || player.paused || currentLine < 0;
+  backToPlaying.hidden = following || player.paused || currentLine < 0 || view !== "transcript" || page !== "lectures";
 }
 
 // only things you do count, the smooth scrolling the app does itself doesn't
@@ -1849,6 +1853,7 @@ function showView(next: View) {
   transcriptList.hidden = next !== "transcript";
   lectureNotes.hidden = next !== "notes";
   if (next === "notes") drawNotes();
+  updateBackToPlaying();
 }
 
 viewSwitch.addEventListener("click", (event) => {
@@ -1900,6 +1905,7 @@ function drawNotes() {
 
   if (notes) {
     notesBody.append(...buildNotes(notes));
+    flagNotes(currentPath, noteStyle, notes);
     return;
   }
 
@@ -1932,6 +1938,52 @@ function drawNotes() {
     state.append(words, write);
   }
   notesBody.append(state);
+}
+
+// --- the ⚠: numbers in the notes or on a card that weren't said in class ---
+// the model sometimes works the math out itself and gets it wrong, so Pro checks every point
+// against what was said around its time
+
+type CheckedPoint = { text: string; at: number | null };
+
+function timeIn(text: string) {
+  // the notes write times as (18:38)
+  const time = text.match(/[([](\d{1,3}):(\d{2})[)\]]/);
+  return time ? Number(time[1]) * 60 + Number(time[2]) : null;
+}
+
+async function notSaid(path: string, points: CheckedPoint[]) {
+  try {
+    return await invoke<string[][]>("plugin:lecture-pro|check_numbers", { path, points });
+  } catch {
+    // no check is better than a false alarm
+    return points.map(() => []);
+  }
+}
+
+function numberWarning(missing: string[]) {
+  const warning = document.createElement("span");
+  warning.className = "number-check";
+  const which = missing.length === 1 ? missing[0] : `${missing.slice(0, -1).join(", ")} and ${missing[missing.length - 1]}`;
+  const said = missing.length === 1 ? "wasn't" : "weren't";
+  warning.textContent = `⚠ ${which} ${said} said in class. Click the time to check it`;
+  return warning;
+}
+
+async function flagNotes(path: string, style: NoteStyle, notes: string) {
+  const points = notes
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith("- "))
+    .map((line) => ({ text: line.slice(2), at: timeIn(line) }));
+  if (points.length === 0) return;
+  const missing = await notSaid(path, points);
+  // you may have switched lecture or style while it checked
+  if (path !== currentPath || style !== noteStyle || view !== "notes") return;
+  const items = notesBody.querySelectorAll<HTMLElement>(".notes-points li");
+  missing.forEach((numbers, index) => {
+    if (numbers.length > 0) items[index]?.append(numberWarning(numbers));
+  });
 }
 
 // the notes as written: a first sentence, "- " points, maybe "Reminders:" with more points.
@@ -2190,6 +2242,13 @@ function drawCards() {
   stage.className = "flashcard-stage";
   stage.append(flashcard);
   cardsBody.append(stage, controls);
+
+  // the answer gets the ⚠ if a number on it wasn't said
+  const checking = card;
+  notSaid(path, [{ text: card.back, at: card.at }]).then(([numbers]) => {
+    if (!numbers || numbers.length === 0 || deck?.[cardNumber] !== checking) return;
+    flashcard.querySelector(".flashcard-face.back .flashcard-text")?.append(numberWarning(numbers));
+  });
 }
 
 function goToCard(number: number) {
