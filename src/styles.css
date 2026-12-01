@@ -817,7 +817,9 @@ button {
   visibility: hidden;
 }
 
-/* the copy that follows the mouse */
+/* the copy that follows the mouse. two classes so .lecture-row's position: relative
+   further down can't win and push it off the screen */
+.lecture-row.drag-ghost,
 .drag-ghost {
   position: fixed;
   top: 0;
@@ -3264,4 +3266,40 @@ body[data-page="lectures"].reviewing .playback {
   font-size: 22px;
   font-weight: 650;
   letter-spacing: -0.01em;
+}
+
+/* lectures without a deck yet, each with its own Make flashcards */
+.no-deck-list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  list-style: none;
+}
+
+.no-deck {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 12px 16px;
+}
+
+.no-deck + .no-deck {
+  border-top: 1px solid var(--line);
+}
+
+.no-deck-words {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.no-deck .deck-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

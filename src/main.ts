@@ -2188,10 +2188,15 @@ async function drawDecks() {
 
   let cardTotal = 0;
   let deckTotal = 0;
+  // older lectures (from before Pro, or before flashcards) don't have one yet
+  const noDeck: LectureSummary[] = [];
   allLectures.forEach((lecture, index) => {
     const count = counts[index];
     const making = cardsMaking.get(lecture.path);
-    if (count === 0 && making === undefined) return;
+    if (count === 0 && making === undefined) {
+      noDeck.push(lecture);
+      return;
+    }
     const top = lecture.folder?.split("/")[0] ?? "";
     const group = groups.get(top) ?? groups.get("")!;
     group.decks.push(buildDeck(lecture, count, making));
@@ -2211,6 +2216,42 @@ async function drawDecks() {
     grid.className = "deck-grid";
     grid.append(...group.decks);
     section.append(heading, grid);
+    deckGroups.append(section);
+  }
+
+  if (noDeck.length > 0) {
+    const section = document.createElement("section");
+    section.className = "deck-group";
+    const heading = document.createElement("h2");
+    heading.className = "deck-group-name";
+    heading.textContent = "No flashcards yet";
+    const list = document.createElement("ul");
+    list.className = "no-deck-list";
+    for (const lecture of noDeck) {
+      const item = document.createElement("li");
+      item.className = "no-deck";
+      const words = document.createElement("span");
+      words.className = "no-deck-words";
+      const name = document.createElement("span");
+      name.className = "deck-name";
+      name.textContent = lectureName(lecture);
+      const when = document.createElement("span");
+      when.className = "deck-details";
+      when.textContent = cardsTrouble.get(lecture.path) ?? formatDate(lecture.recorded_at);
+      words.append(name, when);
+      const make = document.createElement("button");
+      make.type = "button";
+      make.className = "export-button";
+      make.textContent = "Make flashcards";
+      make.addEventListener("click", async () => {
+        make.disabled = true;
+        await askForFlashcards(lecture.path);
+        drawDecks();
+      });
+      item.append(words, make);
+      list.append(item);
+    }
+    section.append(heading, list);
     deckGroups.append(section);
   }
 
