@@ -2291,7 +2291,7 @@ async function drawDecks() {
   const drawing = ++decksDrawn;
   if (!proNames) {
     deckGroups.replaceChildren();
-    decksSummary.textContent = "Flashcards come with Lecture Pro. It makes a deck from each lecture on its own.";
+    decksSummary.textContent = "Flashcards come with Lecture Pro. It makes a deck from each lecture.";
     return;
   }
 
@@ -2389,7 +2389,7 @@ async function drawDecks() {
 
   decksSummary.textContent =
     deckTotal === 0
-      ? "Lecture makes a deck from each lecture on its own, a few minutes after it's transcribed. They'll show up here."
+      ? "Lecture makes a deck from each lecture a few minutes after it's transcribed. They'll show up here."
       : `${cardTotal} ${cardTotal === 1 ? "card" : "cards"} in ${deckTotal} ${deckTotal === 1 ? "deck" : "decks"}, made from your lectures.`;
 }
 
