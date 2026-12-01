@@ -266,6 +266,18 @@
             </button>
             <ol id="exam-notes-list" class="exam-notes-list" hidden></ol>
           </section>
+          <div id="view-switch" class="view-switch" role="tablist" aria-label="Show" hidden>
+            <button type="button" role="tab" aria-selected="true" data-view="transcript">Transcript</button>
+            <button type="button" role="tab" aria-selected="false" data-view="notes">Notes</button>
+          </div>
+          <section id="lecture-notes" class="lecture-notes" hidden>
+            <div class="note-styles" role="radiogroup" aria-label="How detailed">
+              <button type="button" role="radio" aria-checked="true" data-style="short">Short</button>
+              <button type="button" role="radio" aria-checked="false" data-style="step-by-step">Step by step</button>
+            </div>
+            <div id="notes-body" class="notes-body"></div>
+            <p class="notes-caution">Written on your Mac by AI. It can get numbers wrong, so click a time to hear that part.</p>
+          </section>
           <ol id="transcript" class="transcript"></ol>
           <button id="back-to-playing" class="text-button back-to-playing" type="button" hidden>Back to playing</button>
         </section>

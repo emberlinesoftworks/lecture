@@ -1,6 +1,7 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import temml from "temml";
 
 // a word a course fix changed. start and end count characters in the line's text
 type WordFix = { start: number; end: number; heard: string };
@@ -314,6 +315,7 @@ function showTranscript(audioPath: string, transcript: Transcript) {
   lastHidden = -1;
   loadMath(audioPath);
   loadExamNotes(audioPath);
+  loadLectureNotes(audioPath);
 
   // a recording with nothing in it would otherwise just leave a blank screen
   if (segments.length === 0) {
@@ -1689,6 +1691,245 @@ listen<[number, number]>("language-model-progress", (event) => {
   } else {
     languageModelNote.textContent = `Downloading… ${formatSize(done)}`;
   }
+});
+
+// --- study notes (Lecture Pro) ---
+// a Notes tab next to the transcript. Short or Step by step, written on the Mac after each
+// lecture (in the style you picked last), the other style when you switch to it. math is
+// LaTeX shown as real math, and every point ends with a time you can click to hear it
+
+type NoteStyle = "short" | "step-by-step";
+type LectureNotes = { short: string | null; step_by_step: string | null; style: NoteStyle };
+
+const viewSwitch = document.querySelector<HTMLElement>("#view-switch")!;
+const lectureNotes = document.querySelector<HTMLElement>("#lecture-notes")!;
+const notesBody = document.querySelector<HTMLElement>("#notes-body")!;
+const noteStyleButtons = [...document.querySelectorAll<HTMLButtonElement>(".note-styles [data-style]")];
+
+let showingNotes = false;
+let noteStyle: NoteStyle = "short";
+let openNotes: LectureNotes | null = null;
+// "path|style" → how far along, or why it's waiting
+const notesWriting = new Map<string, number | string>();
+// "path|style" → why it couldn't write them
+const notesTrouble = new Map<string, string>();
+// a jump goes this far before the time, since times are rounded to the half minute before
+const JUMP_EARLY_SECS = 10;
+
+const writingKey = (path: string, style: NoteStyle) => `${path}|${style}`;
+
+async function loadLectureNotes(path: string) {
+  openNotes = null;
+  viewSwitch.hidden = !proNames;
+  if (!proNames) {
+    showView(false);
+    return;
+  }
+  try {
+    const notes = await invoke<LectureNotes>("plugin:lecture-pro|lecture_notes", { path });
+    // you may have opened another lecture while this was loading
+    if (path !== currentPath) return;
+    openNotes = notes;
+    noteStyle = notes.style;
+  } catch {
+    openNotes = { short: null, step_by_step: null, style: noteStyle };
+  }
+  drawNotes();
+}
+
+function showView(notes: boolean) {
+  showingNotes = notes;
+  for (const tab of viewSwitch.querySelectorAll<HTMLButtonElement>("[data-view]")) {
+    tab.setAttribute("aria-selected", String((tab.dataset.view === "notes") === notes));
+  }
+  lectureNotes.hidden = !notes;
+  transcriptList.hidden = notes;
+  if (notes) drawNotes();
+}
+
+viewSwitch.addEventListener("click", (event) => {
+  const tab = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-view]");
+  if (tab) showView(tab.dataset.view === "notes");
+});
+
+for (const button of noteStyleButtons) {
+  button.addEventListener("click", () => {
+    noteStyle = button.dataset.style as NoteStyle;
+    // nothing is written until you press Write notes: it takes a minute and warms the Mac
+    drawNotes();
+    // the style you pick is the one new lectures get too
+    invoke("plugin:lecture-pro|set_note_style", { style: noteStyle }).catch(() => {});
+  });
+}
+
+function notesFor(style: NoteStyle) {
+  if (!openNotes) return null;
+  return style === "short" ? openNotes.short : openNotes.step_by_step;
+}
+
+async function askForNotes(path: string, style: NoteStyle) {
+  const key = writingKey(path, style);
+  notesTrouble.delete(key);
+  notesWriting.set(key, 0);
+  drawNotes();
+  try {
+    const when = await invoke<string>("plugin:lecture-pro|write_notes", { path, style });
+    if (when !== "now" && notesWriting.get(key) === 0) notesWriting.set(key, when);
+  } catch (error) {
+    notesWriting.delete(key);
+    notesTrouble.set(key, String(error));
+  }
+  drawNotes();
+}
+
+function drawNotes() {
+  for (const button of noteStyleButtons) {
+    button.setAttribute("aria-checked", String(button.dataset.style === noteStyle));
+  }
+  if (!showingNotes || !currentPath) return;
+  notesBody.replaceChildren();
+  const key = writingKey(currentPath, noteStyle);
+  const notes = notesFor(noteStyle);
+  const writing = notesWriting.get(key);
+  const trouble = notesTrouble.get(key);
+
+  if (notes) {
+    notesBody.append(...buildNotes(notes));
+    return;
+  }
+
+  const state = document.createElement("div");
+  state.className = "notes-state";
+  if (writing !== undefined) {
+    const dot = document.createElement("span");
+    dot.className = "naming-dot";
+    dot.setAttribute("aria-hidden", "true");
+    const words = document.createElement("span");
+    words.textContent =
+      typeof writing === "string"
+        ? (waitingFor[writing] ?? "Will write notes soon").replace("suggest a name", "write notes")
+        : writing > 0
+          ? `Writing notes… ${Math.round(writing * 100)}%`
+          : "Writing notes…";
+    state.append(dot, words);
+  } else {
+    const words = document.createElement("p");
+    const kind = noteStyle === "short" ? "short" : "step-by-step";
+    words.textContent = trouble ?? `No ${kind} notes for this lecture yet. Writing them takes about a minute.`;
+    const write = document.createElement("button");
+    write.type = "button";
+    write.className = "export-button";
+    write.textContent = "Write notes";
+    const path = currentPath;
+    write.addEventListener("click", () => askForNotes(path, noteStyle));
+    state.append(words, write);
+  }
+  notesBody.append(state);
+}
+
+// the notes as written: a first sentence, "- " points, maybe "Reminders:" with more points.
+// everything goes in as text, only the math is turned into markup (by temml, which escapes)
+function buildNotes(notes: string) {
+  const parts: HTMLElement[] = [];
+  let list: HTMLUListElement | null = null;
+  for (const raw of notes.split("\n")) {
+    const line = raw.trim();
+    if (!line) {
+      list = null;
+      continue;
+    }
+    if (/^reminders:?$/i.test(line)) {
+      const heading = document.createElement("h3");
+      heading.className = "notes-heading";
+      heading.textContent = "Reminders";
+      parts.push(heading);
+      list = null;
+      continue;
+    }
+    if (line.startsWith("- ")) {
+      if (!list) {
+        list = document.createElement("ul");
+        list.className = "notes-points";
+        parts.push(list);
+      }
+      const point = document.createElement("li");
+      point.append(...noteText(line.slice(2)));
+      list.append(point);
+      continue;
+    }
+    list = null;
+    const paragraph = document.createElement("p");
+    paragraph.className = "notes-summary";
+    paragraph.append(...noteText(line));
+    parts.push(paragraph);
+  }
+  return parts;
+}
+
+// one line of notes: words, $math$ and (12:40) times
+function noteText(line: string): Node[] {
+  // small models sometimes add **bold** anyway
+  const text = line.replace(/\*\*(.+?)\*\*/g, "$1");
+  const nodes: Node[] = [];
+  const pieces = /\$([^$]+)\$|\((\d{1,3}):(\d{2})\)/g;
+  let from = 0;
+  for (const match of text.matchAll(pieces)) {
+    if (match.index > from) nodes.push(document.createTextNode(text.slice(from, match.index)));
+    if (match[1] !== undefined) {
+      const math = document.createElement("span");
+      math.className = "notes-math";
+      math.innerHTML = temml.renderToString(match[1], { throwOnError: false });
+      nodes.push(math);
+    } else {
+      const secs = Number(match[2]) * 60 + Number(match[3]);
+      const time = document.createElement("button");
+      time.type = "button";
+      time.className = "notes-time";
+      time.textContent = `${match[2]}:${match[3]}`;
+      time.title = "Hear this part";
+      time.addEventListener("click", () => {
+        player.currentTime = Math.max(0, secs - JUMP_EARLY_SECS);
+        player.play();
+        followAgain();
+      });
+      nodes.push(time);
+    }
+    from = match.index + match[0].length;
+  }
+  // "(12:40)." would leave the period dangling after the time button
+  const rest = text.slice(from);
+  if (rest.trim() !== "." || from === 0) nodes.push(document.createTextNode(rest));
+  return nodes;
+}
+
+listen<[string, NoteStyle, number]>("notes-progress", (event) => {
+  if (!proNames) return;
+  const [path, style, progress] = event.payload;
+  notesWriting.set(writingKey(path, style), progress);
+  if (path === currentPath) drawNotes();
+});
+
+listen<[string, NoteStyle, string]>("notes-waiting", (event) => {
+  if (!proNames) return;
+  const [path, style, why] = event.payload;
+  notesWriting.set(writingKey(path, style), why);
+  if (path === currentPath) drawNotes();
+});
+
+listen<[string, NoteStyle]>("notes-ready", (event) => {
+  if (!proNames) return;
+  const [path, style] = event.payload;
+  notesWriting.delete(writingKey(path, style));
+  if (path === currentPath) loadLectureNotes(path);
+});
+
+listen<[string, NoteStyle, string]>("notes-stopped", (event) => {
+  if (!proNames) return;
+  const [path, style, why] = event.payload;
+  const key = writingKey(path, style);
+  notesWriting.delete(key);
+  notesTrouble.set(key, why);
+  if (path === currentPath) drawNotes();
 });
 
 // --- organizing the list: courses, folders, names, moving and deleting ---
