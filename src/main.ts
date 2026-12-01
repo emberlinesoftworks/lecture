@@ -230,12 +230,65 @@ async function updateMeter() {
 // so the transcript gets the room. recording makes it big again
 
 function updateRecorderSize() {
-  const reviewing = !playback.hidden && !recordButton.classList.contains("recording");
+  const reviewing = !playback.hidden && page === "lectures";
   document.body.classList.toggle("reviewing", reviewing);
+  noLecture.hidden = !(page === "lectures" && playback.hidden && coursePage.hidden && setup.hidden);
 }
 
 new MutationObserver(updateRecorderSize).observe(playback, { attributes: true, attributeFilter: ["hidden"] });
 new MutationObserver(updateRecorderSize).observe(recordButton, { attributes: true, attributeFilter: ["class"] });
+
+// --- pages: Lectures, Flashcards, and Record (the REC button) ---
+// the lecture that's open stays open while you go to another page
+
+type Page = "lectures" | "cards" | "record";
+let page: Page = "record";
+const noLecture = document.querySelector<HTMLElement>("#no-lecture")!;
+const decksPage = document.querySelector<HTMLElement>("#decks-page")!;
+const pageTabs = [...document.querySelectorAll<HTMLButtonElement>(".page-tab")];
+const recButton = document.querySelector<HTMLButtonElement>("#rec-button")!;
+const recLabel = document.querySelector<HTMLElement>("#rec-label")!;
+
+function setPage(next: Page) {
+  page = next;
+  document.body.dataset.page = next;
+  for (const tab of pageTabs) {
+    if (tab.dataset.page === next) tab.setAttribute("aria-current", "page");
+    else tab.removeAttribute("aria-current");
+  }
+  recButton.classList.toggle("on", next === "record");
+  // the model screen and a course page close when you go somewhere else
+  if (!setup.hidden && modelStatus?.current) hideSetup();
+  if (next !== "lectures" && !coursePage.hidden) closeCourse();
+  decksPage.hidden = next !== "cards";
+  if (next === "cards") drawDecks();
+  updateRecorderSize();
+}
+
+for (const tab of pageTabs) {
+  tab.addEventListener("click", () => setPage(tab.dataset.page as Page));
+}
+recButton.addEventListener("click", () => setPage("record"));
+
+// REC shows the time while it's recording, on any page
+new MutationObserver(() => {
+  const live = recordButton.classList.contains("recording");
+  recButton.classList.toggle("live", live);
+  recLabel.textContent = live ? `REC ${timer.textContent}` : "REC";
+}).observe(timer, { childList: true, characterData: true, subtree: true });
+new MutationObserver(() => {
+  const live = recordButton.classList.contains("recording");
+  recButton.classList.toggle("live", live);
+  recLabel.textContent = live ? `REC ${timer.textContent}` : "REC";
+}).observe(recordButton, { attributes: true, attributeFilter: ["class"] });
+
+// opening a lecture from the list, a search or a course goes to the Lectures page
+function openFromList(path: string, jumpToLine?: number) {
+  // the deck you were studying belongs to the old lecture
+  studying = false;
+  setPage("lectures");
+  return openLecture(path, jumpToLine);
+}
 
 // --- hiding the sidebar ---
 
@@ -1312,7 +1365,7 @@ speedButton.addEventListener("click", () => {
 
 // space plays and pauses, unless you're typing or on a button
 document.addEventListener("keydown", (event) => {
-  if (event.code !== "Space" || playback.hidden) return;
+  if (event.code !== "Space" || playback.hidden || page !== "lectures") return;
   const target = event.target as HTMLElement;
   if (target.closest("input, textarea, button")) return;
   event.preventDefault();
@@ -1354,6 +1407,7 @@ async function refreshLectureList() {
     invoke<Place[]>("list_places"),
   ]);
   places = allPlaces;
+  allLectures = lectures;
   await loadNameSuggestions(lectures);
   updateRecordInto();
   lectureList.replaceChildren();
@@ -1706,7 +1760,7 @@ const lectureNotes = document.querySelector<HTMLElement>("#lecture-notes")!;
 const notesBody = document.querySelector<HTMLElement>("#notes-body")!;
 const noteStyleButtons = [...document.querySelectorAll<HTMLButtonElement>(".note-styles [data-style]")];
 
-type View = "transcript" | "notes" | "cards";
+type View = "transcript" | "notes";
 let view: View = "transcript";
 let noteStyle: NoteStyle = "short";
 let openNotes: LectureNotes | null = null;
@@ -1746,9 +1800,7 @@ function showView(next: View) {
   }
   transcriptList.hidden = next !== "transcript";
   lectureNotes.hidden = next !== "notes";
-  lectureCards.hidden = next !== "cards";
   if (next === "notes") drawNotes();
-  if (next === "cards") drawCards();
 }
 
 viewSwitch.addEventListener("click", (event) => {
@@ -1982,7 +2034,7 @@ async function askForFlashcards(path: string) {
 }
 
 function drawCards() {
-  if (view !== "cards" || !currentPath) return;
+  if (page !== "cards" || !studying || !currentPath) return;
   cardsBody.replaceChildren();
   const path = currentPath;
   const making = cardsMaking.get(path);
@@ -2091,7 +2143,123 @@ function goToCard(number: number) {
   cardsBody.querySelector<HTMLElement>(".flashcard")?.focus();
 }
 
-// arrows go through the deck while you're on the Flashcards tab
+// --- the Flashcards page: every deck, by course. pick one to study it ---
+
+const deckList = document.querySelector<HTMLElement>("#deck-list")!;
+const deckGroups = document.querySelector<HTMLElement>("#deck-groups")!;
+const decksSummary = document.querySelector<HTMLElement>("#decks-summary")!;
+const studyTitle = document.querySelector<HTMLElement>("#study-title")!;
+const studyBack = document.querySelector<HTMLButtonElement>("#study-back")!;
+
+// a deck is open on the Flashcards page
+let studying = false;
+// so an older, slower draw doesn't land on top of a newer one
+let decksDrawn = 0;
+
+async function drawDecks() {
+  deckList.hidden = studying;
+  lectureCards.hidden = !studying;
+  if (studying) {
+    drawCards();
+    return;
+  }
+  const drawing = ++decksDrawn;
+  if (!proNames) {
+    deckGroups.replaceChildren();
+    decksSummary.textContent = "Flashcards come with Lecture Pro. It makes a deck from each lecture on its own.";
+    return;
+  }
+
+  const counts = await Promise.all(
+    allLectures.map((lecture) =>
+      invoke<Card[] | null>("plugin:lecture-pro|lecture_flashcards", { path: lecture.path })
+        .then((cards) => cards?.length ?? 0)
+        .catch(() => 0),
+    ),
+  );
+  if (drawing !== decksDrawn || studying) return;
+
+  // course (or top folder) → its decks, in the same order as the sidebar
+  const groups = new Map<string, { name: string; decks: HTMLElement[] }>();
+  for (const place of places.filter((place) => !place.path.includes("/"))) {
+    groups.set(place.path, { name: place.name, decks: [] });
+  }
+  groups.set("", { name: "Not in a course", decks: [] });
+
+  let cardTotal = 0;
+  let deckTotal = 0;
+  allLectures.forEach((lecture, index) => {
+    const count = counts[index];
+    const making = cardsMaking.get(lecture.path);
+    if (count === 0 && making === undefined) return;
+    const top = lecture.folder?.split("/")[0] ?? "";
+    const group = groups.get(top) ?? groups.get("")!;
+    group.decks.push(buildDeck(lecture, count, making));
+    cardTotal += count;
+    if (count > 0) deckTotal++;
+  });
+
+  deckGroups.replaceChildren();
+  for (const group of groups.values()) {
+    if (group.decks.length === 0) continue;
+    const section = document.createElement("section");
+    section.className = "deck-group";
+    const heading = document.createElement("h2");
+    heading.className = "deck-group-name";
+    heading.textContent = group.name;
+    const grid = document.createElement("div");
+    grid.className = "deck-grid";
+    grid.append(...group.decks);
+    section.append(heading, grid);
+    deckGroups.append(section);
+  }
+
+  decksSummary.textContent =
+    deckTotal === 0
+      ? "Lecture makes a deck from each lecture on its own, a few minutes after it's transcribed. They'll show up here."
+      : `${cardTotal} ${cardTotal === 1 ? "card" : "cards"} in ${deckTotal} ${deckTotal === 1 ? "deck" : "decks"}, made from your lectures.`;
+}
+
+function buildDeck(lecture: LectureSummary, count: number, making: number | string | undefined) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "deck";
+  const name = document.createElement("span");
+  name.className = "deck-name";
+  name.textContent = lectureName(lecture);
+  const details = document.createElement("span");
+  details.className = "deck-details";
+  const when = formatDate(lecture.recorded_at);
+  if (count > 0) {
+    details.textContent = `${when} · ${count} ${count === 1 ? "card" : "cards"}`;
+  } else {
+    details.textContent = typeof making === "number" && making > 0 ? `Making flashcards… ${Math.round(making * 100)}%` : "Making flashcards…";
+    details.classList.add("making");
+  }
+  button.append(name, details);
+  button.addEventListener("click", () => studyDeck(lecture));
+  return button;
+}
+
+async function studyDeck(lecture: LectureSummary) {
+  studying = true;
+  studyTitle.textContent = lectureName(lecture);
+  cardsBody.replaceChildren();
+  deckList.hidden = true;
+  lectureCards.hidden = false;
+  // the deck's times play this lecture, so it opens behind the scenes
+  if (currentPath !== lecture.path) await openLecture(lecture.path);
+  if (!studying || currentPath !== lecture.path) return;
+  await loadFlashcards(lecture.path);
+  cardsBody.querySelector<HTMLElement>(".flashcard")?.focus();
+}
+
+studyBack.addEventListener("click", () => {
+  studying = false;
+  drawDecks();
+});
+
+// arrows go through the deck while you're studying
 lectureCards.addEventListener("keydown", (event) => {
   if (event.key === "ArrowRight") {
     event.preventDefault();
@@ -2107,6 +2275,7 @@ listen<[string, number]>("cards-progress", (event) => {
   const [path, progress] = event.payload;
   cardsMaking.set(path, progress);
   if (path === currentPath) drawCards();
+  if (page === "cards" && !studying) drawDecks();
 });
 
 listen<[string, string]>("cards-waiting", (event) => {
@@ -2114,6 +2283,7 @@ listen<[string, string]>("cards-waiting", (event) => {
   const [path, why] = event.payload;
   cardsMaking.set(path, why);
   if (path === currentPath) drawCards();
+  if (page === "cards" && !studying) drawDecks();
 });
 
 listen<string>("cards-ready", (event) => {
@@ -2121,6 +2291,7 @@ listen<string>("cards-ready", (event) => {
   const path = event.payload;
   cardsMaking.delete(path);
   if (path === currentPath) loadFlashcards(path);
+  if (page === "cards" && !studying) drawDecks();
 });
 
 listen<[string, string]>("cards-stopped", (event) => {
@@ -2129,6 +2300,7 @@ listen<[string, string]>("cards-stopped", (event) => {
   cardsMaking.delete(path);
   cardsTrouble.set(path, why);
   if (path === currentPath) drawCards();
+  if (page === "cards" && !studying) drawDecks();
 });
 
 // --- organizing the list: courses, folders, names, moving and deleting ---
@@ -2137,6 +2309,7 @@ listen<[string, string]>("cards-stopped", (event) => {
 
 let editing = false;
 let places: Place[] = [];
+let allLectures: LectureSummary[] = [];
 const closedFolders = new Set<string>(loadClosedFolders());
 
 function loadClosedFolders(): string[] {
@@ -2234,7 +2407,7 @@ function buildLecture(lecture: LectureSummary) {
   button.append(name);
   if (lecture.preview) button.append(preview);
   button.append(details);
-  button.addEventListener("click", () => openLecture(lecture.path));
+  button.addEventListener("click", () => openFromList(lecture.path));
   item.append(button);
   const suggestion = buildNameSuggestion(lecture.path);
   if (suggestion) item.append(suggestion);
@@ -2304,7 +2477,7 @@ function buildEditableLecture(lecture: LectureSummary) {
   item.addEventListener("pointerdown", (event) => startPress(event, item));
   item.addEventListener("click", (event) => {
     if ((event.target as HTMLElement).closest("button, select, input")) return;
-    openLecture(lecture.path);
+    openFromList(lecture.path);
   });
 
   const actions = document.createElement("div");
@@ -2849,7 +3022,7 @@ async function runSearch() {
     text.append(highlightMatches(hit.text, query));
 
     button.append(where, text);
-    button.addEventListener("click", () => openLecture(hit.path, hit.line_index));
+    button.addEventListener("click", () => openFromList(hit.path, hit.line_index));
     item.append(button);
     searchResults.append(item);
   }
@@ -2876,6 +3049,10 @@ function forgetOpenLecture() {
   segments = [];
   playback.hidden = true;
   showTitleSuggestion();
+  if (studying) {
+    studying = false;
+    if (page === "cards") drawDecks();
+  }
 }
 
 exportButton.addEventListener("click", async () => {
@@ -2981,6 +3158,7 @@ async function transcribe(path: string, marks: number[], totalMs: number) {
     const seconds = Math.round((Date.now() - started) / 1000);
     statusText.textContent = `Transcribed in ${seconds}s`;
     showTranscript(path, transcript);
+    if (segments.length > 0 && page === "record") setPage("lectures");
     if (SHOW_UNSURE) crossCheck(path);
   } finally {
     transcribingLabel = "";
@@ -3011,6 +3189,7 @@ recordButton.addEventListener("click", async () => {
         const markNote = stopped.marks.length > 0 ? `, ${stopped.marks.length} marked` : "";
         statusText.textContent = `Transcript ready${markNote}`;
         showTranscript(stopped.path, stopped.transcript);
+        if (segments.length > 0) setPage("lectures");
         if (SHOW_UNSURE) crossCheck(stopped.path);
       } else {
         await transcribe(stopped.path, stopped.marks, recordedMs);
@@ -3100,6 +3279,7 @@ async function openCourse(folder: string) {
   recorder.hidden = true;
   playback.hidden = true;
   coursePage.hidden = false;
+  if (page !== "lectures") setPage("lectures");
   heardInput.focus();
 }
 
@@ -3545,7 +3725,7 @@ function drawExamGroups(groups: ExamGroup[]) {
         said.textContent = note.said;
         const tags = examTags(note);
         button.append(time, ...(tags ? [tags] : []), said);
-        button.addEventListener("click", () => openLecture(note.path, note.line));
+        button.addEventListener("click", () => openFromList(note.path, note.line));
         item.append(button, moveMenu(note.path, note.start_ms, group.name, note.chosen, openCourseSettings.exams ?? [], reloadCourse));
         list.append(item);
       }
@@ -3697,7 +3877,7 @@ async function importFiles(paths: string[]) {
   await refreshLectureList();
   // the last one added, or the one you chose to open instead
   const toOpen = last?.path ?? openInstead;
-  if (toOpen) await openLecture(toOpen);
+  if (toOpen) await openFromList(toOpen);
   if (failed.length > 0) {
     statusText.textContent = failed.join(". ");
   } else if (added === 0) {

@@ -7,7 +7,7 @@
     <title>Lecture</title>
     <script type="module" src="/src/main.ts" defer></script>
   </head>
-  <body>
+  <body data-page="record">
     <!-- the title bar is hidden, so this strip is what you drag the window by -->
     <div class="drag-bar" data-tauri-drag-region></div>
 
@@ -63,6 +63,19 @@
           Speech model: <span id="model-name"></span>
         </button>
       </aside>
+
+      <div class="main-column">
+        <!-- the pages, and REC on the right. also something to drag the window by -->
+        <header class="topbar" data-tauri-drag-region>
+          <nav class="page-tabs" aria-label="Pages">
+            <button class="page-tab" type="button" data-page="lectures">Lectures</button>
+            <button class="page-tab" type="button" data-page="cards">Flashcards</button>
+          </nav>
+          <button id="rec-button" class="rec-button on" type="button" title="Record a lecture">
+            <span class="rec-dot" aria-hidden="true"></span>
+            <span id="rec-label">REC</span>
+          </button>
+        </header>
 
       <main class="app">
         <!-- first launch: pick and download a speech model -->
@@ -197,6 +210,28 @@
           <p id="course-status" class="course-status" role="status"></p>
         </section>
 
+        <!-- the Lectures page with nothing open yet -->
+        <section id="no-lecture" class="no-lecture" hidden>
+          <p>Pick a lecture on the left, or press REC to record a new one.</p>
+        </section>
+
+        <!-- the Flashcards page: every lecture's deck, by course -->
+        <section id="decks-page" class="decks-page" hidden>
+          <div id="deck-list" class="deck-list">
+            <h1 class="decks-title">Flashcards</h1>
+            <p id="decks-summary" class="decks-summary"></p>
+            <div id="deck-groups" class="deck-groups"></div>
+          </div>
+          <section id="lecture-cards" class="study" hidden>
+            <div class="study-top">
+              <button id="study-back" class="text-button" type="button">All decks</button>
+              <h2 id="study-title" class="study-title"></h2>
+            </div>
+            <div id="cards-body"></div>
+            <p class="notes-caution">Made on your Mac by AI. It can get answers wrong, so click a time to hear that part.</p>
+          </section>
+        </section>
+
         <section id="recorder" class="recorder">
           <p id="timer" class="timer">00:00</p>
           <div id="meter" class="meter" aria-hidden="true"></div>
@@ -269,7 +304,6 @@
           <div id="view-switch" class="view-switch" role="tablist" aria-label="Show" hidden>
             <button type="button" role="tab" aria-selected="true" data-view="transcript">Transcript</button>
             <button type="button" role="tab" aria-selected="false" data-view="notes">Notes</button>
-            <button type="button" role="tab" aria-selected="false" data-view="cards">Flashcards</button>
           </div>
           <section id="lecture-notes" class="lecture-notes" hidden>
             <div class="note-styles" role="radiogroup" aria-label="How detailed">
@@ -279,14 +313,11 @@
             <div id="notes-body" class="notes-body"></div>
             <p class="notes-caution">Written on your Mac by AI. It can get numbers wrong, so click a time to hear that part.</p>
           </section>
-          <section id="lecture-cards" class="lecture-notes lecture-cards" hidden>
-            <div id="cards-body"></div>
-            <p class="notes-caution">Made on your Mac by AI. It can get answers wrong, so click a time to hear that part.</p>
-          </section>
           <ol id="transcript" class="transcript"></ol>
           <button id="back-to-playing" class="text-button back-to-playing" type="button" hidden>Back to playing</button>
         </section>
       </main>
+      </div>
     </div>
     <dialog id="duplicate-dialog" class="ask-dialog" aria-labelledby="duplicate-title">
       <h2 id="duplicate-title" class="ask-title"></h2>

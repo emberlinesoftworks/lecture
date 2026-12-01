@@ -9,36 +9,50 @@
   font-weight: 300 800;
 }
 
-@font-face {
-  font-family: "Tektur";
-  src: url("./assets/fonts/tektur.woff2") format("woff2");
-  font-weight: 400 900;
-  font-stretch: 75% 100%;
-}
-
 :root {
-  --bg: #0b0605;
-  --bg-elevated: #130a08;
-  --bg-elevated-2: #1b0e0c;
-  --line: #2a1714;
-  --line-strong: #45251f;
-  --text: #f6ebe4;
-  --text-muted: #a99089;
-  --text-faint: #957f78;
-  --accent: #ff5a1f;
-  --accent-hot: #ffa02e;
-  --text-on-accent: #170605;
+  /* light by default, dark when the mac is in dark mode (see below) */
+  --bg: #fafafb;
+  --bg-elevated: #ffffff;
+  --bg-elevated-2: #f1f2f4;
+  --line: #e3e5e8;
+  --line-strong: #cfd2d7;
+  --text: #16181d;
+  --text-muted: #5e636e;
+  --text-faint: #6b707a;
+  --accent: #e8501c;
+  --accent-hover: #d4461a;
+  --accent-hot: #c93c0c;
+  --text-on-accent: #ffffff;
+  --shadow-strength: 0.18;
 
   --font-body: "Bricolage Grotesque", "Avenir Next", system-ui, sans-serif;
-  --font-display: "Tektur", var(--font-body);
+  --font-display: var(--font-body);
 
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --sidebar-width: 272px;
 
-  color-scheme: dark;
+  color-scheme: light dark;
   scrollbar-color: var(--line-strong) transparent;
   caret-color: var(--accent);
   accent-color: var(--accent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #141518;
+    --bg-elevated: #1c1d21;
+    --bg-elevated-2: #26282d;
+    --line: #2a2c31;
+    --line-strong: #3a3d44;
+    --text: #ecedef;
+    --text-muted: #a1a5ad;
+    --text-faint: #8d9199;
+    --accent: #ff6a2e;
+    --accent-hover: #ff7d47;
+    --accent-hot: #ff8a5c;
+    --text-on-accent: #141518;
+    --shadow-strength: 1;
+  }
 }
 
 * {
@@ -232,7 +246,7 @@ button {
 .search:focus-visible {
   outline: none;
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px rgba(255, 90, 31, 0.18);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
 }
 
 /* the lectures scroll on their own. it reaches out to the sidebar's edge so the scrollbar
@@ -350,7 +364,7 @@ button {
 
 .view-switch button[aria-selected="true"],
 .note-styles button[aria-checked="true"] {
-  background: rgba(255, 255, 255, 0.08);
+  background: color-mix(in srgb, var(--text) 8%, transparent);
   color: var(--text);
 }
 
@@ -795,8 +809,8 @@ button {
 /* the gap the lecture will land in, it moves through the list while dragging */
 .lecture-row.drop-slot {
   border-radius: 8px;
-  background: rgba(255, 90, 31, 0.06);
-  box-shadow: inset 0 0 0 1px rgba(255, 90, 31, 0.45);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
 }
 
 .lecture-row.drop-slot > * {
@@ -813,7 +827,7 @@ button {
   background: var(--bg-elevated-2);
   box-shadow:
     inset 0 0 0 1px var(--line-strong),
-    0 12px 28px -8px rgba(0, 0, 0, 0.75);
+    0 12px 28px -8px rgb(0 0 0 / calc(0.75 * var(--shadow-strength)));
   list-style: none;
   pointer-events: none;
   cursor: grabbing;
@@ -913,8 +927,8 @@ body.dragging-lecture * {
 .icon-button.confirming {
   width: auto;
   padding: 0 8px;
-  border-color: #ff8a5c;
-  color: #ff8a5c;
+  border-color: var(--accent-hot);
+  color: var(--accent-hot);
   font-size: 12px;
   white-space: nowrap;
 }
@@ -927,7 +941,7 @@ body.dragging-lecture * {
 
 .search-text mark {
   border-radius: 3px;
-  background: rgba(255, 90, 31, 0.24);
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
   color: var(--text);
 }
 
@@ -1078,7 +1092,7 @@ body.dragging-lecture * {
 
 .plan-badge-pro {
   border-color: transparent;
-  background: #2a1410;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
   color: var(--accent-hot);
   font-family: var(--font-display);
   font-weight: 600;
@@ -1135,14 +1149,14 @@ body.dragging-lecture * {
   width: 0%;
   height: 100%;
   border-radius: inherit;
-  background: linear-gradient(90deg, var(--accent), var(--accent-hot));
+  background: linear-gradient(var(--accent), var(--accent));
   transition: width 300ms var(--ease-out);
 }
 
 .setup-error {
   min-height: 1.4em;
   margin: 0;
-  color: #ff8a5c;
+  color: var(--accent-hot);
   font-size: 13.5px;
 }
 
@@ -1190,7 +1204,7 @@ body.dragging-lecture * {
 
 @media (hover: hover) and (pointer: fine) {
   .download-button:not(:disabled):hover {
-    background: #ff6b33;
+    background: var(--accent-hover);
   }
 
   .setup-back:not(:disabled):hover {
@@ -1250,7 +1264,7 @@ body.dragging-lecture * {
   width: 3px;
   height: 100%;
   border-radius: 2px;
-  background: linear-gradient(to top, var(--accent), var(--accent-hot));
+  background: var(--accent);
   opacity: 0.18;
   transform: scaleY(0.08);
   transition:
@@ -1302,8 +1316,8 @@ body.dragging-lecture * {
 
 .record.recording {
   border-color: var(--accent);
-  background: #24100b;
-  box-shadow: 0 12px 28px -12px rgba(0, 0, 0, 0.7);
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-elevated));
+  box-shadow: 0 12px 28px -12px rgb(0 0 0 / calc(0.7 * var(--shadow-strength)));
 }
 
 .dot {
@@ -1379,7 +1393,7 @@ body.dragging-lecture * {
 
 /* the mic isn't giving us anything, this needs to be noticed */
 .status.warning {
-  color: #ff8a5c;
+  color: var(--accent-hot);
 }
 
 .progress {
@@ -1400,31 +1414,6 @@ body.dragging-lecture * {
   container-type: inline-size;
   width: 100%;
   max-width: 720px;
-  margin-top: 44px;
-  padding-top: 28px;
-  border-top: 1px solid var(--line);
-}
-
-/* small crosses where the line ends, like on the website */
-.playback::before,
-.playback::after {
-  content: "";
-  position: absolute;
-  top: -6px;
-  width: 11px;
-  height: 11px;
-  background:
-    linear-gradient(var(--text-muted), var(--text-muted)) center / 1px 100% no-repeat,
-    linear-gradient(var(--text-muted), var(--text-muted)) center / 100% 1px no-repeat;
-  opacity: 0.6;
-}
-
-.playback::before {
-  left: -6px;
-}
-
-.playback::after {
-  right: -6px;
 }
 
 .playback-header {
@@ -1510,10 +1499,7 @@ body.dragging-lecture * {
   padding: 8px 14px 8px 10px;
   border: 1px solid var(--line);
   border-radius: 14px;
-  background:
-    linear-gradient(180deg, rgba(255, 90, 31, 0.04), transparent 60%),
-    var(--bg-elevated);
-  box-shadow: inset 0 1px 0 rgba(255, 235, 228, 0.03);
+  background: var(--bg-elevated);
 }
 
 .player-play,
@@ -1562,7 +1548,7 @@ body.dragging-lecture * {
 }
 
 .player-play.playing {
-  box-shadow: 0 8px 18px -8px rgba(0, 0, 0, 0.8);
+  box-shadow: 0 8px 18px -8px rgb(0 0 0 / calc(0.8 * var(--shadow-strength)));
 }
 
 .player-skip {
@@ -1627,7 +1613,7 @@ body.dragging-lecture * {
   height: 4px;
   border-radius: 999px;
   background:
-    linear-gradient(90deg, var(--accent), var(--accent-hot)) 0 0 / var(--progress) 100% no-repeat,
+    linear-gradient(var(--accent), var(--accent)) 0 0 / var(--progress) 100% no-repeat,
     var(--line-strong);
 }
 
@@ -1637,7 +1623,7 @@ body.dragging-lecture * {
   margin-top: -5px;
   border-radius: 50%;
   background: var(--text);
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.55);
+  box-shadow: 0 2px 6px rgb(0 0 0 / calc(0.55 * var(--shadow-strength)));
   transition: transform 160ms var(--ease-out);
   -webkit-appearance: none;
 }
@@ -1707,7 +1693,7 @@ body.dragging-lecture * {
   }
 
   .player-play:hover {
-    background: #ff6b33;
+    background: var(--accent-hover);
   }
 
   .scrub-mark:hover::before {
@@ -1762,7 +1748,7 @@ body.dragging-lecture * {
 /* the stretch a mark covers gets a faint ember wash,
    and its first line gets the dot */
 .line.in-mark {
-  background: rgba(255, 90, 31, 0.06);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
 }
 
 .line.marked time {
@@ -1783,7 +1769,7 @@ body.dragging-lecture * {
 /* whatever is playing right now */
 .line.current,
 .line.in-mark.current {
-  background: rgba(255, 90, 31, 0.15);
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
 }
 
 .line.current time {
@@ -1974,7 +1960,7 @@ body.dragging-lecture * {
   color: var(--text-muted);
   font-size: 14px;
   text-decoration: line-through;
-  text-decoration-color: rgba(255, 138, 92, 0.5);
+  text-decoration-color: color-mix(in srgb, var(--accent-hot) 50%, transparent);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -2204,7 +2190,7 @@ body.dragging-lecture * {
 .fixed-word {
   border-radius: 3px;
   text-decoration: underline;
-  text-decoration-color: rgba(255, 160, 46, 0.7);
+  text-decoration-color: color-mix(in srgb, var(--accent-hot) 70%, transparent);
   text-decoration-thickness: 1.5px;
   text-underline-offset: 4px;
   cursor: pointer;
@@ -2213,7 +2199,7 @@ body.dragging-lecture * {
 
 .fixed-word:hover,
 .fixed-word.active {
-  background: rgba(255, 160, 46, 0.16);
+  background: color-mix(in srgb, var(--accent-hot) 16%, transparent);
 }
 
 .fix-popup {
@@ -2226,7 +2212,7 @@ body.dragging-lecture * {
   border: 1px solid var(--line-strong);
   border-radius: 12px;
   background: var(--bg-elevated-2);
-  box-shadow: 0 16px 32px -12px rgba(0, 0, 0, 0.8);
+  box-shadow: 0 16px 32px -12px rgb(0 0 0 / calc(0.8 * var(--shadow-strength)));
 }
 
 .fix-popup[hidden] {
@@ -2328,7 +2314,7 @@ body.dragging-lecture * {
   background: var(--bg-elevated-2);
   color: var(--text);
   font-size: 13px;
-  box-shadow: 0 12px 24px -8px rgba(0, 0, 0, 0.9);
+  box-shadow: 0 12px 24px -8px rgb(0 0 0 / calc(0.9 * var(--shadow-strength)));
   transform: translateX(-50%);
 }
 
@@ -2438,7 +2424,7 @@ body.dragging-lecture * {
 .unsure-word {
   border-radius: 3px;
   text-decoration: underline dotted;
-  text-decoration-color: rgba(240, 225, 220, 0.45);
+  text-decoration-color: color-mix(in srgb, var(--text) 45%, transparent);
   text-decoration-thickness: 1.5px;
   text-underline-offset: 4px;
   cursor: pointer;
@@ -2447,7 +2433,7 @@ body.dragging-lecture * {
 
 .unsure-word:hover,
 .unsure-word.active {
-  background: rgba(240, 225, 220, 0.1);
+  background: color-mix(in srgb, var(--text) 10%, transparent);
 }
 
 .option-button {
@@ -2457,7 +2443,7 @@ body.dragging-lecture * {
 
 /* in a math course, the line you're fixing shows its spoken words */
 .line.spoken {
-  background: rgba(255, 160, 46, 0.07);
+  background: color-mix(in srgb, var(--accent-hot) 7%, transparent);
   box-shadow: inset 2px 0 0 var(--accent-hot);
 }
 
@@ -2506,7 +2492,7 @@ body.dragging-lecture * {
 .exam-notes-count {
   padding: 0 7px;
   border-radius: 999px;
-  background: rgba(255, 160, 46, 0.14);
+  background: color-mix(in srgb, var(--accent-hot) 14%, transparent);
   color: var(--accent-hot);
   font-size: 12px;
   line-height: 1.6;
@@ -2543,7 +2529,7 @@ body.dragging-lecture * {
 }
 
 .exam-notes-list button:hover {
-  background: rgba(255, 255, 255, 0.04);
+  background: color-mix(in srgb, var(--text) 4%, transparent);
 }
 
 .exam-notes-list time {
@@ -2810,7 +2796,7 @@ body.dragging-lecture * {
   width: var(--done, 0%);
   height: 100%;
   border-radius: inherit;
-  background: linear-gradient(90deg, var(--accent), var(--accent-hot));
+  background: linear-gradient(var(--accent), var(--accent));
   transition: width 400ms var(--ease-out);
 }
 
@@ -2827,7 +2813,7 @@ body.dragging-lecture * {
   z-index: 100;
   display: grid;
   place-items: center;
-  background: rgba(11, 6, 5, 0.72);
+  background: color-mix(in srgb, var(--bg) 72%, transparent);
   pointer-events: none;
 }
 
@@ -2872,11 +2858,11 @@ body.dragging-lecture * {
   border-radius: 16px;
   background: var(--bg-elevated);
   color: var(--text);
-  box-shadow: 0 24px 48px -16px rgba(0, 0, 0, 0.85);
+  box-shadow: 0 24px 48px -16px rgb(0 0 0 / calc(0.85 * var(--shadow-strength)));
 }
 
 .ask-dialog::backdrop {
-  background: rgba(11, 6, 5, 0.6);
+  background: color-mix(in srgb, var(--bg) 60%, transparent);
 }
 
 .ask-title {
@@ -3002,3 +2988,280 @@ body.dragging-lecture * {
   line-height: 1.5;
 }
 
+
+/* --- pages: tabs along the top, REC on the right --- */
+
+.main-column {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  height: 100vh;
+}
+
+.main-column > .app {
+  flex: 1;
+  min-height: 0;
+  padding-top: 40px;
+}
+
+/* sits above the invisible drag strip so the tabs can be clicked */
+.topbar {
+  position: relative;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  height: 52px;
+  padding: 0 16px 0 20px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-elevated);
+  user-select: none;
+  -webkit-user-select: none;
+  transition: padding-left 280ms var(--ease-out);
+}
+
+/* room for the traffic lights and the show-sidebar button */
+.layout.collapsed .topbar {
+  padding-left: 124px;
+}
+
+.page-tabs {
+  display: flex;
+  gap: 4px;
+  margin-right: auto;
+}
+
+.page-tab {
+  padding: 6px 14px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+  transition: background 140ms var(--ease-out), color 140ms var(--ease-out);
+}
+
+.page-tab[aria-current="page"] {
+  background: var(--bg-elevated-2);
+  color: var(--text);
+  font-weight: 550;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .page-tab:not([aria-current="page"]):hover {
+    color: var(--text);
+  }
+}
+
+.rec-button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: background 140ms var(--ease-out), border-color 140ms var(--ease-out);
+}
+
+.rec-button.on {
+  border-color: var(--line-strong);
+  background: var(--bg-elevated-2);
+}
+
+.rec-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+/* recording: solid, with the time, so you see it from any page */
+.rec-button.live {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--text-on-accent);
+}
+
+.rec-button.live .rec-dot {
+  background: var(--text-on-accent);
+  animation: rec-blink 1.6s ease-in-out infinite;
+}
+
+@keyframes rec-blink {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rec-button.live .rec-dot {
+    animation: none;
+  }
+}
+
+/* each page shows only its own part */
+body[data-page="record"] .playback,
+body[data-page="record"] .course-page,
+body[data-page="cards"] .playback,
+body[data-page="cards"] .course-page,
+body[data-page="cards"] .recorder,
+body:not([data-page="cards"]) .decks-page {
+  display: none;
+}
+
+/* on the Lectures page the recorder is only its message line (exported, transcribing...) */
+body[data-page="lectures"] .recorder > :not(.status, .progress, .transcribe-bar) {
+  display: none;
+}
+
+body[data-page="lectures"] .recorder {
+  flex-flow: column;
+  gap: 8px;
+  padding-top: 0;
+}
+
+body[data-page="lectures"] .status {
+  min-height: 0;
+  font-size: 13px;
+}
+
+body[data-page="lectures"] .status:empty,
+body[data-page="lectures"] .progress:empty {
+  display: none;
+}
+
+body[data-page="lectures"].reviewing .playback {
+  margin-top: 0;
+}
+
+/* the speech model screen is on its own, whatever page */
+.app:has(> .setup:not([hidden])) > :not(.setup) {
+  display: none !important;
+}
+
+.no-lecture[hidden],
+.decks-page[hidden],
+.study[hidden],
+.deck-list[hidden] {
+  display: none;
+}
+
+.no-lecture {
+  margin: auto 0;
+  padding-bottom: 10vh;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+/* --- Flashcards page --- */
+
+.decks-page {
+  width: 100%;
+  max-width: 980px;
+}
+
+.decks-title {
+  margin: 0;
+  font-size: 26px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+}
+
+.decks-summary {
+  margin: 6px 0 0;
+  color: var(--text-muted);
+  font-size: 14px;
+}
+
+.deck-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 32px;
+  margin-top: 32px;
+}
+
+.deck-group-name {
+  margin: 0 0 14px;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.deck-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 14px;
+}
+
+.deck {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 112px;
+  padding: 18px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--bg-elevated);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms var(--ease-out), transform 140ms var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .deck:hover {
+    border-color: var(--line-strong);
+  }
+}
+
+.deck:active {
+  transform: scale(0.98);
+}
+
+.deck-name {
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.deck-details {
+  margin-top: auto;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.deck-details.making {
+  color: var(--accent-hot);
+}
+
+.study {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  width: 100%;
+  max-width: 640px;
+  margin: 0 auto;
+}
+
+.study-top {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.study-title {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
