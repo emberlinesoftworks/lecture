@@ -248,6 +248,14 @@ const decksPage = document.querySelector<HTMLElement>("#decks-page")!;
 const pageTabs = [...document.querySelectorAll<HTMLButtonElement>(".page-tab")];
 const recButton = document.querySelector<HTMLButtonElement>("#rec-button")!;
 const recLabel = document.querySelector<HTMLElement>("#rec-label")!;
+const topMark = document.querySelector<HTMLButtonElement>("#top-mark")!;
+
+// Mark sits next to REC while recording, except on the Record page, which has its own
+function showTopMark() {
+  topMark.hidden = !recordButton.classList.contains("recording") || page === "record";
+}
+
+topMark.addEventListener("click", () => markButton.click());
 
 function setPage(next: Page) {
   page = next;
@@ -264,6 +272,7 @@ function setPage(next: Page) {
   if (next === "cards") drawDecks();
   updateRecorderSize();
   updateBackToPlaying();
+  showTopMark();
 }
 
 for (const tab of pageTabs) {
@@ -281,6 +290,7 @@ new MutationObserver(() => {
   const live = recordButton.classList.contains("recording");
   recButton.classList.toggle("live", live);
   recLabel.textContent = live ? `REC ${timer.textContent}` : "REC";
+  showTopMark();
 }).observe(recordButton, { attributes: true, attributeFilter: ["class"] });
 
 // opening a lecture from the list, a search or a course goes to the Lectures page
@@ -1965,8 +1975,7 @@ function numberWarning(missing: string[]) {
   const warning = document.createElement("span");
   warning.className = "number-check";
   const which = missing.length === 1 ? missing[0] : `${missing.slice(0, -1).join(", ")} and ${missing[missing.length - 1]}`;
-  const said = missing.length === 1 ? "wasn't" : "weren't";
-  warning.textContent = `⚠ ${which} ${said} said in class. Click the time to check it`;
+  warning.textContent = `⚠ Didn't hear ${which} around this part of class. Click the time to check it`;
   return warning;
 }
 

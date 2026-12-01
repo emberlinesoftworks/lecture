@@ -3312,3 +3312,24 @@ body[data-page="lectures"].reviewing .playback {
   font-size: 13px;
   font-weight: 450;
 }
+
+/* Mark, next to REC while recording */
+.top-mark {
+  padding: 6px 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--bg-elevated-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.top-mark[hidden] {
+  display: none;
+}
+
+.top-mark:active {
+  transform: scale(0.96);
+}
