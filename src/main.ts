@@ -1706,7 +1706,8 @@ const lectureNotes = document.querySelector<HTMLElement>("#lecture-notes")!;
 const notesBody = document.querySelector<HTMLElement>("#notes-body")!;
 const noteStyleButtons = [...document.querySelectorAll<HTMLButtonElement>(".note-styles [data-style]")];
 
-let showingNotes = false;
+type View = "transcript" | "notes" | "cards";
+let view: View = "transcript";
 let noteStyle: NoteStyle = "short";
 let openNotes: LectureNotes | null = null;
 // "path|style" → how far along, or why it's waiting
@@ -1722,9 +1723,10 @@ async function loadLectureNotes(path: string) {
   openNotes = null;
   viewSwitch.hidden = !proNames;
   if (!proNames) {
-    showView(false);
+    showView("transcript");
     return;
   }
+  loadFlashcards(path);
   try {
     const notes = await invoke<LectureNotes>("plugin:lecture-pro|lecture_notes", { path });
     // you may have opened another lecture while this was loading
@@ -1737,19 +1739,21 @@ async function loadLectureNotes(path: string) {
   drawNotes();
 }
 
-function showView(notes: boolean) {
-  showingNotes = notes;
+function showView(next: View) {
+  view = next;
   for (const tab of viewSwitch.querySelectorAll<HTMLButtonElement>("[data-view]")) {
-    tab.setAttribute("aria-selected", String((tab.dataset.view === "notes") === notes));
+    tab.setAttribute("aria-selected", String(tab.dataset.view === next));
   }
-  lectureNotes.hidden = !notes;
-  transcriptList.hidden = notes;
-  if (notes) drawNotes();
+  transcriptList.hidden = next !== "transcript";
+  lectureNotes.hidden = next !== "notes";
+  lectureCards.hidden = next !== "cards";
+  if (next === "notes") drawNotes();
+  if (next === "cards") drawCards();
 }
 
 viewSwitch.addEventListener("click", (event) => {
   const tab = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-view]");
-  if (tab) showView(tab.dataset.view === "notes");
+  if (tab) showView(tab.dataset.view as View);
 });
 
 for (const button of noteStyleButtons) {
@@ -1786,7 +1790,7 @@ function drawNotes() {
   for (const button of noteStyleButtons) {
     button.setAttribute("aria-checked", String(button.dataset.style === noteStyle));
   }
-  if (!showingNotes || !currentPath) return;
+  if (view !== "notes" || !currentPath) return;
   notesBody.replaceChildren();
   const key = writingKey(currentPath, noteStyle);
   const notes = notesFor(noteStyle);
@@ -1932,6 +1936,201 @@ listen<[string, NoteStyle, string]>("notes-stopped", (event) => {
   if (path === currentPath) drawNotes();
 });
 
+// --- flashcards (Lecture Pro) ---
+// made only when you ask (Make flashcards). one card at a time: click it (or Space) to flip,
+// arrows to go through the deck. the back has the time it was said, to hear it
+
+type Card = { front: string; back: string; at: number | null };
+
+const lectureCards = document.querySelector<HTMLElement>("#lecture-cards")!;
+const cardsBody = document.querySelector<HTMLElement>("#cards-body")!;
+
+let deck: Card[] | null = null;
+let cardNumber = 0;
+let showingBack = false;
+// path → how far along, or why it's waiting
+const cardsMaking = new Map<string, number | string>();
+// path → why it couldn't make them
+const cardsTrouble = new Map<string, string>();
+
+async function loadFlashcards(path: string) {
+  deck = null;
+  cardNumber = 0;
+  showingBack = false;
+  try {
+    const cards = await invoke<Card[] | null>("plugin:lecture-pro|lecture_flashcards", { path });
+    if (path !== currentPath) return;
+    deck = cards && cards.length > 0 ? cards : null;
+  } catch {
+    deck = null;
+  }
+  drawCards();
+}
+
+async function askForFlashcards(path: string) {
+  cardsTrouble.delete(path);
+  cardsMaking.set(path, 0);
+  drawCards();
+  try {
+    const when = await invoke<string>("plugin:lecture-pro|make_flashcards", { path });
+    if (when !== "now" && cardsMaking.get(path) === 0) cardsMaking.set(path, when);
+  } catch (error) {
+    cardsMaking.delete(path);
+    cardsTrouble.set(path, String(error));
+  }
+  drawCards();
+}
+
+function drawCards() {
+  if (view !== "cards" || !currentPath) return;
+  cardsBody.replaceChildren();
+  const path = currentPath;
+  const making = cardsMaking.get(path);
+
+  if (making !== undefined || !deck) {
+    const state = document.createElement("div");
+    state.className = "notes-state";
+    if (making !== undefined) {
+      const dot = document.createElement("span");
+      dot.className = "naming-dot";
+      dot.setAttribute("aria-hidden", "true");
+      const words = document.createElement("span");
+      words.textContent =
+        typeof making === "string"
+          ? (waitingFor[making] ?? "Will make flashcards soon").replace("suggest a name", "make flashcards")
+          : making > 0
+            ? `Making flashcards… ${Math.round(making * 100)}%`
+            : "Making flashcards…";
+      state.append(dot, words);
+    } else {
+      const words = document.createElement("p");
+      words.textContent = cardsTrouble.get(path) ?? "No flashcards for this lecture yet. Making them takes about a minute.";
+      const make = document.createElement("button");
+      make.type = "button";
+      make.className = "export-button";
+      make.textContent = "Make flashcards";
+      make.addEventListener("click", () => askForFlashcards(path));
+      state.append(words, make);
+    }
+    cardsBody.append(state);
+    return;
+  }
+
+  const card = deck[cardNumber];
+  // both sides are drawn, back to back, and flipping turns the card over
+  const flashcard = document.createElement("button");
+  flashcard.type = "button";
+  flashcard.className = "flashcard";
+  const side = (which: "front" | "back") => {
+    const face = document.createElement("div");
+    face.className = `flashcard-face ${which}`;
+    const label = document.createElement("span");
+    label.className = "flashcard-side";
+    label.textContent = which === "front" ? "Question" : "Answer";
+    const text = document.createElement("div");
+    text.className = "flashcard-text";
+    text.append(...noteText(which === "front" ? card.front : card.back));
+    const hint = document.createElement("span");
+    hint.className = "flashcard-hint";
+    hint.textContent = which === "front" ? "Click to see the answer" : "Click to see the question";
+    face.append(label, text, hint);
+    return face;
+  };
+  flashcard.append(side("front"), side("back"));
+
+  const controls = document.createElement("div");
+  controls.className = "flashcard-controls";
+  const previous = iconButton(icons.left, "Previous card");
+  previous.disabled = cardNumber === 0;
+  previous.addEventListener("click", () => goToCard(cardNumber - 1));
+  const count = document.createElement("span");
+  count.className = "flashcard-count";
+  count.textContent = `${cardNumber + 1} of ${deck.length}`;
+  const next = iconButton(icons.right, "Next card");
+  next.disabled = cardNumber === deck.length - 1;
+  next.addEventListener("click", () => goToCard(cardNumber + 1));
+  controls.append(previous, count, next);
+
+  // the answer's time, only once you've turned the card over
+  let time: HTMLButtonElement | null = null;
+  if (card.at !== null) {
+    const secs = card.at;
+    time = document.createElement("button");
+    time.type = "button";
+    time.className = "notes-time";
+    time.textContent = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`;
+    time.title = "Hear this part";
+    time.addEventListener("click", () => {
+      player.currentTime = Math.max(0, secs - JUMP_EARLY_SECS);
+      player.play();
+      followAgain();
+    });
+    controls.append(time);
+  }
+
+  const turn = (back: boolean) => {
+    showingBack = back;
+    flashcard.classList.toggle("flipped", back);
+    flashcard.setAttribute("aria-label", back ? `Answer: ${card.back}. Click to see the question` : `Question: ${card.front}. Click to see the answer`);
+    if (time) time.hidden = !back;
+  };
+  turn(showingBack);
+  flashcard.addEventListener("click", () => turn(!showingBack));
+
+  const stage = document.createElement("div");
+  stage.className = "flashcard-stage";
+  stage.append(flashcard);
+  cardsBody.append(stage, controls);
+}
+
+function goToCard(number: number) {
+  if (!deck) return;
+  cardNumber = Math.max(0, Math.min(deck.length - 1, number));
+  showingBack = false;
+  drawCards();
+  cardsBody.querySelector<HTMLElement>(".flashcard")?.focus();
+}
+
+// arrows go through the deck while you're on the Flashcards tab
+lectureCards.addEventListener("keydown", (event) => {
+  if (event.key === "ArrowRight") {
+    event.preventDefault();
+    goToCard(cardNumber + 1);
+  } else if (event.key === "ArrowLeft") {
+    event.preventDefault();
+    goToCard(cardNumber - 1);
+  }
+});
+
+listen<[string, number]>("cards-progress", (event) => {
+  if (!proNames) return;
+  const [path, progress] = event.payload;
+  cardsMaking.set(path, progress);
+  if (path === currentPath) drawCards();
+});
+
+listen<[string, string]>("cards-waiting", (event) => {
+  if (!proNames) return;
+  const [path, why] = event.payload;
+  cardsMaking.set(path, why);
+  if (path === currentPath) drawCards();
+});
+
+listen<string>("cards-ready", (event) => {
+  if (!proNames) return;
+  const path = event.payload;
+  cardsMaking.delete(path);
+  if (path === currentPath) loadFlashcards(path);
+});
+
+listen<[string, string]>("cards-stopped", (event) => {
+  if (!proNames) return;
+  const [path, why] = event.payload;
+  cardsMaking.delete(path);
+  cardsTrouble.set(path, why);
+  if (path === currentPath) drawCards();
+});
+
 // --- organizing the list: courses, folders, names, moving and deleting ---
 // both are real folders in Documents/Lecture, so Finder shows the same thing.
 // courses sit at the top and can have folders inside them, one level deep
@@ -1988,6 +2187,8 @@ function svgIcon(path: string) {
 
 const icons = {
   chevron: svgIcon('<path d="M7.5 5 12.5 10l-5 5" />'),
+  left: svgIcon('<path d="M12.5 5 7.5 10l5 5" />'),
+  right: svgIcon('<path d="M7.5 5 12.5 10l-5 5" />'),
   grip: svgIcon('<circle cx="7.5" cy="5" r="1" /><circle cx="12.5" cy="5" r="1" /><circle cx="7.5" cy="10" r="1" /><circle cx="12.5" cy="10" r="1" /><circle cx="7.5" cy="15" r="1" /><circle cx="12.5" cy="15" r="1" />'),
   pencil: svgIcon('<path d="M12.5 4.5l3 3L8 15H5v-3z" />'),
   folder: svgIcon('<path d="M3 6.5V15h14V7.5H9.5L8 5.5H3z" />'),

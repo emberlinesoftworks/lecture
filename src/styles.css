@@ -441,6 +441,116 @@ button {
   font-size: 12.5px;
 }
 
+/* --- flashcards (Lecture Pro) --- */
+
+/* the card turns over in 3D: both sides sit in the same spot, back to back */
+.flashcard-stage {
+  max-width: 64ch;
+  perspective: 1400px;
+}
+
+.flashcard {
+  display: grid;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 14px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transform-style: preserve-3d;
+  transition: transform 0.5s cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+
+.flashcard.flipped {
+  transform: rotateY(180deg);
+}
+
+.flashcard-face {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  grid-area: 1 / 1;
+  min-height: 200px;
+  padding: 22px 24px 18px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--bg-elevated);
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}
+
+.flashcard:hover .flashcard-face {
+  border-color: var(--line-strong);
+}
+
+/* the answer side gets a touch of ember so you can tell which side you're on */
+.flashcard-face.back {
+  border-color: color-mix(in srgb, var(--accent-hot) 45%, var(--line));
+  transform: rotateY(180deg);
+}
+
+.flashcard-side {
+  color: var(--text-faint);
+  font-size: 12.5px;
+}
+
+.flashcard-face.back .flashcard-side {
+  color: var(--accent-hot);
+}
+
+.flashcard-text {
+  flex: 1;
+  font-size: 17px;
+  line-height: 1.6;
+}
+
+.flashcard-hint {
+  color: var(--text-faint);
+  font-size: 12px;
+}
+
+/* no spinning for people who turned motion down: the sides just swap */
+@media (prefers-reduced-motion: reduce) {
+  .flashcard,
+  .flashcard.flipped,
+  .flashcard-face.back {
+    transform: none;
+    transition: none;
+  }
+
+  .flashcard-face.back,
+  .flashcard.flipped .flashcard-face.front {
+    visibility: hidden;
+  }
+
+  .flashcard.flipped .flashcard-face.back {
+    visibility: visible;
+  }
+}
+
+.flashcard-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.flashcard-count {
+  min-width: 64px;
+  color: var(--text-muted);
+  font-size: 13.5px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.flashcard-controls .icon-button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
 /* --- suggested names (Lecture Pro) --- */
 
 .name-suggestion {

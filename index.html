@@ -269,6 +269,7 @@
           <div id="view-switch" class="view-switch" role="tablist" aria-label="Show" hidden>
             <button type="button" role="tab" aria-selected="true" data-view="transcript">Transcript</button>
             <button type="button" role="tab" aria-selected="false" data-view="notes">Notes</button>
+            <button type="button" role="tab" aria-selected="false" data-view="cards">Flashcards</button>
           </div>
           <section id="lecture-notes" class="lecture-notes" hidden>
             <div class="note-styles" role="radiogroup" aria-label="How detailed">
@@ -277,6 +278,10 @@
             </div>
             <div id="notes-body" class="notes-body"></div>
             <p class="notes-caution">Written on your Mac by AI. It can get numbers wrong, so click a time to hear that part.</p>
+          </section>
+          <section id="lecture-cards" class="lecture-notes lecture-cards" hidden>
+            <div id="cards-body"></div>
+            <p class="notes-caution">Made on your Mac by AI. It can get answers wrong, so click a time to hear that part.</p>
           </section>
           <ol id="transcript" class="transcript"></ol>
           <button id="back-to-playing" class="text-button back-to-playing" type="button" hidden>Back to playing</button>
