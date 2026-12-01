@@ -101,6 +101,21 @@ impl Pacer {
         }
         *self.last.lock().unwrap() = std::time::Instant::now();
     }
+
+    // the same, but a break ends early once stop is set (Cancel shouldn't wait out a break)
+    pub fn pause_unless_stopped(&self, stop: &AtomicBool, on_resting: &dyn Fn(bool)) {
+        let worked = self.last.lock().unwrap().elapsed();
+        let pause = pause_for(&current_heat(), worked);
+        if !pause.is_zero() && !stop.load(Ordering::SeqCst) {
+            on_resting(true);
+            rest(pause, stop);
+            while current_heat() == Heat::Hot && !stop.load(Ordering::SeqCst) {
+                rest(Duration::from_secs(10), stop);
+            }
+            on_resting(false);
+        }
+        *self.last.lock().unwrap() = std::time::Instant::now();
+    }
 }
 
 impl Default for Pacer {

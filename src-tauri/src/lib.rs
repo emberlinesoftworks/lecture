@@ -266,26 +266,43 @@ struct ImportedLecture {
     length_ms: i64,
 }
 
+// Cancel while a file is transcribing. whisper checks it as it goes and gives up
+static STOP_FILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// what a cancelled transcription returns, so the window can tell it from a real error
+const CANCELLED: &str = "Cancelled";
+
+#[tauri::command]
+fn cancel_transcribing() {
+    STOP_FILE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 // a whole recording at once (an import, Transcribe again), at a pace that keeps the mac cool
 fn transcribe_file(app: &tauri::AppHandle, model_path: &std::path::Path, wav_path: &std::path::Path) -> Result<Vec<transcriber::Segment>, String> {
+    // a Cancel from an earlier one doesn't count for this one
+    STOP_FILE.store(false, std::sync::atomic::Ordering::SeqCst);
     let report = progress_reporter(app);
     let resting_app = app.clone();
     // full speed is a setting on the Speech model screen: no breaks, and the Mac gets warm
     let full_speed = models_folder(app).is_ok_and(|folder| models::full_speed(&folder));
-    if full_speed {
-        return transcriber::transcribe(model_path, wav_path, report);
-    }
-    let pacer = cooling::Pacer::new();
-    let paced: transcriber::ProgressReport = std::sync::Arc::new(move |done_ms| {
-        report(done_ms);
-        pacer.pause_if_warm(&|resting| {
-            let _ = resting_app.emit("file-resting", resting);
+    let lines = if full_speed {
+        transcriber::transcribe(model_path, wav_path, report, &STOP_FILE)
+    } else {
+        let pacer = cooling::Pacer::new();
+        let paced: transcriber::ProgressReport = std::sync::Arc::new(move |done_ms| {
+            report(done_ms);
+            pacer.pause_unless_stopped(&STOP_FILE, &|resting| {
+                let _ = resting_app.emit("file-resting", resting);
+            });
         });
-    });
-    // low priority like during class, then back to normal since this thread gets reused
-    cooling::run_in_background();
-    let lines = transcriber::transcribe(model_path, wav_path, paced);
-    cooling::hurry_up();
+        // low priority like during class, then back to normal since this thread gets reused
+        cooling::run_in_background();
+        let lines = transcriber::transcribe(model_path, wav_path, paced, &STOP_FILE);
+        cooling::hurry_up();
+        lines
+    };
+    if STOP_FILE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return Err(CANCELLED.into());
+    }
     lines
 }
 
@@ -334,11 +351,8 @@ async fn retranscribe(app: tauri::AppHandle, path: String) -> Result<Transcript,
     // keep the name you gave it
     let title = lectures::load_transcript(&wav_path).ok().and_then(|old| old.title);
 
-    let transcript_path = wav_path.with_extension("json");
-    if transcript_path.exists() {
-        std::fs::copy(&transcript_path, wav_path.with_extension("before.json")).map_err(|e| e.to_string())?;
-    }
-
+    // nothing on disk changes until whisper is done, so Cancel (or an error) leaves the
+    // lecture exactly how it was, its old .before.json included
     let audio_path = wav_path.clone();
     let progress_app = app.clone();
     let _ = app.emit("file-transcribing", true);
@@ -350,6 +364,10 @@ async fn retranscribe(app: tauri::AppHandle, path: String) -> Result<Transcript,
     let lines = lines.map_err(|e| e.to_string())??;
 
     let transcript = make_transcript(&wav_path, title, lines, &marks);
+    let transcript_path = wav_path.with_extension("json");
+    if transcript_path.exists() {
+        std::fs::copy(&transcript_path, wav_path.with_extension("before.json")).map_err(|e| e.to_string())?;
+    }
     save_transcript(&wav_path, &transcript)?;
     let _ = app.emit("lecture-transcribed", &path);
     Ok(transcript)
@@ -782,6 +800,7 @@ fn start(context: tauri::Context<tauri::Wry>, pro_features: Option<tauri::plugin
             mic_level,
             transcribe,
             retranscribe,
+            cancel_transcribing,
             delete_lecture,
             change_back_fix,
             fix_word,

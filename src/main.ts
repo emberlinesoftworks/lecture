@@ -383,6 +383,7 @@ function showTranscript(audioPath: string, transcript: Transcript) {
   updateScrubFill();
   playback.hidden = segments.length === 0;
   highlightOpenLecture();
+  showRetranscribeButton();
 }
 
 // --- each lecture picks up where you stopped listening ---
@@ -1438,6 +1439,46 @@ let nameSuggestions: Record<string, string> = {};
 const namingNow = new Map<string, number | string>();
 // lectures you asked for a name, so it can tell you if it couldn't
 const askedForName = new Set<string>();
+
+// --- Cancel for names, notes and flashcards (Lecture Pro) ---
+// the window goes back right away. progress that was already on its way is ignored until
+// Pro says it's stopped (an empty reason), so the button doesn't flip back to Cancel
+
+type ProJob = "name" | "notes" | "cards";
+const cancelling = new Set<string>();
+const jobKey = (job: ProJob, path: string, style?: NoteStyle) => `${job}|${path}|${style ?? ""}`;
+
+async function cancelJob(job: ProJob, path: string, style?: NoteStyle) {
+  const key = jobKey(job, path, style);
+  cancelling.add(key);
+  if (job === "name") {
+    namingNow.delete(path);
+    askedForName.delete(path);
+    showNameState(path);
+  } else if (job === "notes" && style) {
+    notesWriting.delete(writingKey(path, style));
+    if (path === currentPath) drawNotes();
+  } else if (job === "cards") {
+    cardsMaking.delete(path);
+    if (path === currentPath) drawCards();
+    if (page === "cards" && !studying) drawDecks();
+  }
+  try {
+    await invoke("plugin:lecture-pro|cancel_job", { path, job, style: style ?? null });
+  } catch (error) {
+    cancelling.delete(key);
+    statusText.textContent = String(error);
+  }
+}
+
+function cancelButton(onClick: () => void) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "export-button";
+  button.textContent = "Cancel";
+  button.addEventListener("click", onClick);
+  return button;
+}
 // why it couldn't, shown for a few seconds where the suggestion would have been
 const nameNotes = new Map<string, string>();
 
@@ -1559,8 +1600,8 @@ function showTitleSuggestion() {
   titleSuggestion.replaceChildren();
   if (!proNames || !currentPath) return;
   const working = namingNow.has(currentPath);
-  suggestNameButton.disabled = working;
-  suggestNameButton.textContent = working ? "Suggesting…" : "Suggest a name";
+  suggestNameButton.textContent = working ? "Cancel" : "Suggest a name";
+  suggestNameButton.title = working ? "Stop suggesting a name" : "Read the transcript and suggest a name for this lecture";
   const line = buildNameSuggestion(currentPath);
   if (line) titleSuggestion.append(line);
 }
@@ -1587,6 +1628,7 @@ async function forgetNameSuggestion(path: string) {
 }
 
 async function askForSuggestedName(path: string) {
+  cancelling.delete(jobKey("name", path));
   nameNotes.delete(path);
   // shows it's working right away, before Pro even answers
   namingNow.set(path, 0);
@@ -1604,12 +1646,15 @@ async function askForSuggestedName(path: string) {
 }
 
 suggestNameButton.addEventListener("click", () => {
-  if (currentPath) askForSuggestedName(currentPath);
+  if (!currentPath) return;
+  if (namingNow.has(currentPath)) cancelJob("name", currentPath);
+  else askForSuggestedName(currentPath);
 });
 
 listen<[string, number]>("naming-progress", (event) => {
   if (!proNames) return;
   const [path, progress] = event.payload;
+  if (cancelling.has(jobKey("name", path))) return;
   namingNow.set(path, progress);
   showNameState(path);
 });
@@ -1617,6 +1662,7 @@ listen<[string, number]>("naming-progress", (event) => {
 listen<[string, string]>("naming-waiting", (event) => {
   if (!proNames) return;
   const [path, why] = event.payload;
+  if (cancelling.has(jobKey("name", path))) return;
   namingNow.set(path, why);
   showNameState(path);
 });
@@ -1624,6 +1670,7 @@ listen<[string, string]>("naming-waiting", (event) => {
 listen<[string, string]>("name-suggested", (event) => {
   if (!proNames) return;
   const [path, name] = event.payload;
+  cancelling.delete(jobKey("name", path));
   namingNow.delete(path);
   askedForName.delete(path);
   nameSuggestions[path] = name;
@@ -1634,9 +1681,10 @@ listen<[string, string]>("naming-stopped", (event) => {
   if (!proNames) return;
   const [path, why] = event.payload;
   namingNow.delete(path);
+  cancelling.delete(jobKey("name", path));
   // it only says why if you asked. lectures it skips on its own (you already named it,
-  // nothing was said) don't need a message
-  if (askedForName.delete(path)) {
+  // nothing was said) don't need a message. no reason means you cancelled it
+  if (askedForName.delete(path) && why) {
     noteAboutName(path, why);
   } else {
     showNameState(path);
@@ -1824,6 +1872,7 @@ function notesFor(style: NoteStyle) {
 }
 
 async function askForNotes(path: string, style: NoteStyle) {
+  cancelling.delete(jobKey("notes", path, style));
   const key = writingKey(path, style);
   notesTrouble.delete(key);
   notesWriting.set(key, 0);
@@ -1867,7 +1916,9 @@ function drawNotes() {
         : writing > 0
           ? `Writing notes… ${Math.round(writing * 100)}%`
           : "Writing notes…";
-    state.append(dot, words);
+    const path = currentPath;
+    const style = noteStyle;
+    state.append(dot, words, cancelButton(() => cancelJob("notes", path, style)));
   } else {
     const words = document.createElement("p");
     const kind = noteStyle === "short" ? "short" : "step-by-step";
@@ -1961,6 +2012,7 @@ function noteText(line: string): Node[] {
 listen<[string, NoteStyle, number]>("notes-progress", (event) => {
   if (!proNames) return;
   const [path, style, progress] = event.payload;
+  if (cancelling.has(jobKey("notes", path, style))) return;
   notesWriting.set(writingKey(path, style), progress);
   if (path === currentPath) drawNotes();
 });
@@ -1968,6 +2020,7 @@ listen<[string, NoteStyle, number]>("notes-progress", (event) => {
 listen<[string, NoteStyle, string]>("notes-waiting", (event) => {
   if (!proNames) return;
   const [path, style, why] = event.payload;
+  if (cancelling.has(jobKey("notes", path, style))) return;
   notesWriting.set(writingKey(path, style), why);
   if (path === currentPath) drawNotes();
 });
@@ -1975,6 +2028,7 @@ listen<[string, NoteStyle, string]>("notes-waiting", (event) => {
 listen<[string, NoteStyle]>("notes-ready", (event) => {
   if (!proNames) return;
   const [path, style] = event.payload;
+  cancelling.delete(jobKey("notes", path, style));
   notesWriting.delete(writingKey(path, style));
   if (path === currentPath) loadLectureNotes(path);
 });
@@ -1984,7 +2038,9 @@ listen<[string, NoteStyle, string]>("notes-stopped", (event) => {
   const [path, style, why] = event.payload;
   const key = writingKey(path, style);
   notesWriting.delete(key);
-  notesTrouble.set(key, why);
+  cancelling.delete(jobKey("notes", path, style));
+  // no reason means you cancelled it, so it just goes back to Write notes
+  if (why) notesTrouble.set(key, why);
   if (path === currentPath) drawNotes();
 });
 
@@ -2020,6 +2076,7 @@ async function loadFlashcards(path: string) {
 }
 
 async function askForFlashcards(path: string) {
+  cancelling.delete(jobKey("cards", path));
   cardsTrouble.delete(path);
   cardsMaking.set(path, 0);
   drawCards();
@@ -2053,7 +2110,7 @@ function drawCards() {
           : making > 0
             ? `Making flashcards… ${Math.round(making * 100)}%`
             : "Making flashcards…";
-      state.append(dot, words);
+      state.append(dot, words, cancelButton(() => cancelJob("cards", path)));
     } else {
       const words = document.createElement("p");
       words.textContent = cardsTrouble.get(path) ?? "No flashcards for this lecture yet. Making them takes about a minute.";
@@ -2193,7 +2250,7 @@ async function drawDecks() {
   allLectures.forEach((lecture, index) => {
     const count = counts[index];
     const making = cardsMaking.get(lecture.path);
-    if (count === 0 && making === undefined) {
+    if (count === 0) {
       noDeck.push(lecture);
       return;
     }
@@ -2237,18 +2294,25 @@ async function drawDecks() {
       name.textContent = lectureName(lecture);
       const when = document.createElement("span");
       when.className = "deck-details";
-      when.textContent = cardsTrouble.get(lecture.path) ?? formatDate(lecture.recorded_at);
+      const making = cardsMaking.get(lecture.path);
       words.append(name, when);
-      const make = document.createElement("button");
-      make.type = "button";
-      make.className = "export-button";
-      make.textContent = "Make flashcards";
-      make.addEventListener("click", async () => {
-        make.disabled = true;
-        await askForFlashcards(lecture.path);
-        drawDecks();
-      });
-      item.append(words, make);
+      if (making !== undefined) {
+        when.classList.add("making");
+        when.textContent = typeof making === "number" && making > 0 ? `Making flashcards… ${Math.round(making * 100)}%` : "Making flashcards…";
+        item.append(words, cancelButton(() => cancelJob("cards", lecture.path)));
+      } else {
+        when.textContent = cardsTrouble.get(lecture.path) ?? formatDate(lecture.recorded_at);
+        const make = document.createElement("button");
+        make.type = "button";
+        make.className = "export-button";
+        make.textContent = "Make flashcards";
+        make.addEventListener("click", async () => {
+          make.disabled = true;
+          await askForFlashcards(lecture.path);
+          drawDecks();
+        });
+        item.append(words, make);
+      }
       list.append(item);
     }
     section.append(heading, list);
@@ -2314,6 +2378,7 @@ lectureCards.addEventListener("keydown", (event) => {
 listen<[string, number]>("cards-progress", (event) => {
   if (!proNames) return;
   const [path, progress] = event.payload;
+  if (cancelling.has(jobKey("cards", path))) return;
   cardsMaking.set(path, progress);
   if (path === currentPath) drawCards();
   if (page === "cards" && !studying) drawDecks();
@@ -2322,6 +2387,7 @@ listen<[string, number]>("cards-progress", (event) => {
 listen<[string, string]>("cards-waiting", (event) => {
   if (!proNames) return;
   const [path, why] = event.payload;
+  if (cancelling.has(jobKey("cards", path))) return;
   cardsMaking.set(path, why);
   if (path === currentPath) drawCards();
   if (page === "cards" && !studying) drawDecks();
@@ -2330,6 +2396,7 @@ listen<[string, string]>("cards-waiting", (event) => {
 listen<string>("cards-ready", (event) => {
   if (!proNames) return;
   const path = event.payload;
+  cancelling.delete(jobKey("cards", path));
   cardsMaking.delete(path);
   if (path === currentPath) loadFlashcards(path);
   if (page === "cards" && !studying) drawDecks();
@@ -2339,7 +2406,9 @@ listen<[string, string]>("cards-stopped", (event) => {
   if (!proNames) return;
   const [path, why] = event.payload;
   cardsMaking.delete(path);
-  cardsTrouble.set(path, why);
+  cancelling.delete(jobKey("cards", path));
+  // no reason means you cancelled it
+  if (why) cardsTrouble.set(path, why);
   if (path === currentPath) drawCards();
   if (page === "cards" && !studying) drawDecks();
 });
@@ -3148,12 +3217,31 @@ listen<number>("transcribe-progress", (event) => {
   if (transcribingTotalMs > 0) showTranscribeBar((done / transcribingTotalMs) * 100);
 });
 
-// runs the lecture through the speech model again, the old transcript is kept as .before.json
+// the lecture being transcribed again, if one is. its button turns into Cancel
+let retranscribing = "";
+
+// Cancel only on the lecture it's working on. any other lecture just can't start one yet
+function showRetranscribeButton() {
+  const working = retranscribing !== "";
+  const here = working && retranscribing === currentPath;
+  retranscribeButton.textContent = here ? "Cancel" : "Transcribe again";
+  retranscribeButton.title = here ? "Stop, and keep the transcript you had" : "Run this lecture through the speech model again";
+  retranscribeButton.disabled = (working && !here) || importing;
+}
+
+// runs the lecture through the speech model again, the old transcript is kept as .before.json.
+// nothing on disk changes until it's done, so Cancel leaves the lecture exactly as it was
 retranscribeButton.addEventListener("click", async () => {
+  if (retranscribing) {
+    retranscribeButton.disabled = true;
+    retranscribeButton.textContent = "Cancelling…";
+    invoke("cancel_transcribing").catch(() => {});
+    return;
+  }
   const path = currentPath;
-  retranscribeButton.disabled = true;
+  retranscribing = path;
   recordButton.disabled = true;
-  retranscribeButton.textContent = "Transcribing...";
+  showRetranscribeButton();
   statusText.textContent = "Transcribing this lecture again. A 75 minute class takes about 6 to 8 minutes";
   transcribingTotalMs = player.duration > 0 ? player.duration * 1000 : (segments[segments.length - 1]?.end_ms ?? 0);
   transcribingLabel = "Transcribing again";
@@ -3173,12 +3261,12 @@ retranscribeButton.addEventListener("click", async () => {
     await refreshLectureList();
   } catch (error) {
     transcribingLabel = "";
-    statusText.textContent = String(error);
+    statusText.textContent = String(error) === "Cancelled" ? "Cancelled. The transcript is the same as before" : String(error);
   } finally {
     showTranscribeBar(null);
-    retranscribeButton.disabled = false;
+    retranscribing = "";
     recordButton.disabled = false;
-    retranscribeButton.textContent = "Transcribe again";
+    showRetranscribeButton();
   }
 });
 

@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -81,11 +82,12 @@ pub struct WordFix {
 // tells the window how far into the recording whisper has gotten, in ms
 pub type ProgressReport = Arc<dyn Fn(i64) + Send + Sync>;
 
-// transcribes a whole recording from its file
-pub fn transcribe(model_path: &Path, wav_path: &Path, on_progress: ProgressReport) -> Result<Vec<Segment>, String> {
+// transcribes a whole recording from its file. setting stop (Cancel) makes whisper give up
+// partway, and this returns an error
+pub fn transcribe(model_path: &Path, wav_path: &Path, on_progress: ProgressReport, stop: &'static AtomicBool) -> Result<Vec<Segment>, String> {
     let audio = load_audio(wav_path)?;
     let transcriber = Transcriber::load(model_path)?;
-    transcribe_audio(&transcriber.context, transcriber.voice_detector.as_ref(), &audio, Some(on_progress))
+    transcribe_audio(&transcriber.context, transcriber.voice_detector.as_ref(), &audio, Some(on_progress), Some(stop))
 }
 
 // keeps the model loaded so it can transcribe piece after piece during a class
@@ -106,7 +108,7 @@ impl Transcriber {
     // turns 16k mono audio into lines. start_ms is where this audio
     // begins in the recording, so the times line up with the whole file
     pub fn transcribe_audio(&self, audio: &[f32], start_ms: i64) -> Result<Vec<Segment>, String> {
-        let mut lines = transcribe_audio(&self.context, self.voice_detector.as_ref(), audio, None)?;
+        let mut lines = transcribe_audio(&self.context, self.voice_detector.as_ref(), audio, None, None)?;
         for line in &mut lines {
             line.start_ms += start_ms;
             line.end_ms += start_ms;
@@ -153,6 +155,7 @@ fn transcribe_audio(
     voice_detector: Option<&Mutex<WhisperVadContext>>,
     audio: &[f32],
     on_progress: Option<ProgressReport>,
+    stop: Option<&'static AtomicBool>,
 ) -> Result<Vec<Segment>, String> {
     // cut long silences down before whisper sees the audio.
     // the times get mapped back to the real recording below
@@ -184,6 +187,14 @@ fn transcribe_audio(
             let ms = squeezed_ms * percent as i64 / 100;
             report(if progress_pieces.is_empty() { ms } else { original_ms(&progress_pieces, ms) });
         });
+    }
+
+    // whisper asks before each piece of work whether to give up.
+    // boxed on purpose: whisper-rs's abort trampoline only reads the closure right when its
+    // type is Box<dyn FnMut() -> bool> (a plain closure gets read as the wrong type)
+    if let Some(stop) = stop {
+        let should_stop: Box<dyn FnMut() -> bool> = Box::new(move || stop.load(Ordering::SeqCst));
+        params.set_abort_callback_safe(should_stop);
     }
 
     state.full(params, &squeezed).map_err(|e| format!("transcription failed: {e}"))?;
