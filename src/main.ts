@@ -2,6 +2,7 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import temml from "temml";
+import type { PDFDocumentLoadingTask, PDFDocumentProxy, RenderTask } from "pdfjs-dist";
 
 // a word a course fix changed. start and end count characters in the line's text
 type WordFix = { start: number; end: number; heard: string };
@@ -258,6 +259,10 @@ function showTopMark() {
 topMark.addEventListener("click", () => markButton.click());
 
 function setPage(next: Page) {
+  // a slide opened big belongs to the lecture, so leaving the page closes it
+  // (a recording finishing or an import can switch pages while it's open)
+  const full = document.querySelector<HTMLElement>("#slide-full");
+  if (full && !full.hidden) closeFullSlide();
   page = next;
   document.body.dataset.page = next;
   for (const tab of pageTabs) {
@@ -382,6 +387,7 @@ function showTranscript(audioPath: string, transcript: Transcript) {
   loadMath(audioPath);
   loadExamNotes(audioPath);
   loadLectureNotes(audioPath);
+  loadSlides(audioPath);
 
   // a recording with nothing in it would otherwise just leave a blank screen
   if (segments.length === 0) {
@@ -1378,6 +1384,20 @@ speedButton.addEventListener("click", () => {
   speedButton.textContent = `${speed}×`;
 });
 
+// on the Slides tab, left and right go through the slides (space still plays)
+document.addEventListener("keydown", (event) => {
+  if (page !== "lectures" || view !== "slides" || playback.hidden || !slidesFile) return;
+  if (event.metaKey || event.ctrlKey || event.altKey) return;
+  if (event.target instanceof Element && event.target.closest("input, textarea, select")) return;
+  if (event.key === "ArrowRight") {
+    event.preventDefault();
+    goToSlide(slideNumber + 1);
+  } else if (event.key === "ArrowLeft") {
+    event.preventDefault();
+    goToSlide(slideNumber - 1);
+  }
+});
+
 // space plays and pauses, unless you're typing or on a button
 document.addEventListener("keydown", (event) => {
   if (event.code !== "Space" || playback.hidden || page !== "lectures") return;
@@ -1818,11 +1838,12 @@ type NoteStyle = "short" | "step-by-step";
 type LectureNotes = { short: string | null; step_by_step: string | null; style: NoteStyle };
 
 const viewSwitch = document.querySelector<HTMLElement>("#view-switch")!;
+const notesTab = viewSwitch.querySelector<HTMLButtonElement>('[data-view="notes"]')!;
 const lectureNotes = document.querySelector<HTMLElement>("#lecture-notes")!;
 const notesBody = document.querySelector<HTMLElement>("#notes-body")!;
 const noteStyleButtons = [...document.querySelectorAll<HTMLButtonElement>(".note-styles [data-style]")];
 
-type View = "transcript" | "notes";
+type View = "transcript" | "notes" | "slides";
 let view: View = "transcript";
 let noteStyle: NoteStyle = "short";
 let openNotes: LectureNotes | null = null;
@@ -1837,9 +1858,11 @@ const writingKey = (path: string, style: NoteStyle) => `${path}|${style}`;
 
 async function loadLectureNotes(path: string) {
   openNotes = null;
-  viewSwitch.hidden = !proNames;
+  // Transcript and Slides are for everyone, Notes comes with Pro
+  viewSwitch.hidden = false;
+  notesTab.hidden = !proNames;
   if (!proNames) {
-    showView("transcript");
+    if (view === "notes") showView("transcript");
     return;
   }
   loadFlashcards(path);
@@ -1862,7 +1885,10 @@ function showView(next: View) {
   }
   transcriptList.hidden = next !== "transcript";
   lectureNotes.hidden = next !== "notes";
+  lectureSlides.hidden = next !== "slides";
+  if (next !== "slides") closeFullSlide();
   if (next === "notes") drawNotes();
+  if (next === "slides") drawSlides();
   updateBackToPlaying();
 }
 
@@ -1948,6 +1974,418 @@ function drawNotes() {
     state.append(words, write);
   }
   notesBody.append(state);
+}
+
+// --- slides: the professor's PDF, kept with the lecture (<stem>.slides.pdf) ---
+// drawn with pdf.js, which is only loaded the first time a lecture with slides is opened
+
+const lectureSlides = document.querySelector<HTMLElement>("#lecture-slides")!;
+const slidesEmpty = document.querySelector<HTMLElement>("#slides-empty")!;
+const slidesView = document.querySelector<HTMLElement>("#slides-view")!;
+const slideCanvas = document.querySelector<HTMLCanvasElement>("#slide-canvas")!;
+const slideCount = document.querySelector<HTMLElement>("#slide-count")!;
+const slidePrev = document.querySelector<HTMLButtonElement>("#slide-prev")!;
+const slideNext = document.querySelector<HTMLButtonElement>("#slide-next")!;
+const slidesInput = document.querySelector<HTMLInputElement>("#slides-input")!;
+
+// the open lecture's PDF on disk, if it has one
+let slidesFile: string | null = null;
+// the task keeps the PDF open: destroying it frees the memory and the worker's copy
+let slideDeck: { file: string; task: PDFDocumentLoadingTask; doc: PDFDocumentProxy } | null = null;
+let slideNumber = 1;
+let slideRender: RenderTask | null = null;
+// bumped by Replace: the new PDF has the same name, so this keeps the webview from reusing the old one
+let slidesVersion = 0;
+
+function closeSlideDeck() {
+  closeFullSlide();
+  slideDeck?.task.destroy();
+  slideDeck = null;
+}
+
+async function pdfjs() {
+  const pdf = await import("pdfjs-dist");
+  if (!pdf.GlobalWorkerOptions.workerSrc) {
+    const worker = await import("pdfjs-dist/build/pdf.worker.min.mjs?url");
+    pdf.GlobalWorkerOptions.workerSrc = worker.default;
+  }
+  return pdf;
+}
+
+async function loadSlides(path: string) {
+  closeFullSlide();
+  slidesFile = null;
+  slideNumber = 1;
+  try {
+    slidesFile = await invoke<string | null>("lecture_slides", { path });
+  } catch {
+    slidesFile = null;
+  }
+  if (path !== currentPath) return;
+  if (view === "slides") drawSlides();
+}
+
+async function drawSlides() {
+  if (view !== "slides") return;
+  const file = slidesFile;
+  slidesEmpty.hidden = file !== null;
+  slidesView.hidden = file === null;
+  if (!file) return;
+
+  try {
+    if (slideDeck?.file !== file) {
+      const old = slideDeck;
+      slideDeck = null;
+      old?.task.destroy();
+      const pdf = await pdfjs();
+      const task = pdf.getDocument({ url: `${convertFileSrc(file)}?v=${slidesVersion}` });
+      const doc = await task.promise;
+      // another lecture (or Replace) may have come along while it loaded
+      if (file !== slidesFile) {
+        task.destroy();
+        return;
+      }
+      slideDeck = { file, task, doc };
+    }
+    await drawSlide();
+  } catch (error) {
+    slidesView.hidden = true;
+    slidesEmpty.hidden = false;
+    statusText.textContent = `Couldn't open the slides: ${error}`;
+  }
+}
+
+async function drawSlide() {
+  if (!slideDeck || view !== "slides") return;
+  const { doc } = slideDeck;
+  slideNumber = Math.min(Math.max(1, slideNumber), doc.numPages);
+  slideCount.textContent = `${slideNumber} of ${doc.numPages}`;
+  slidePrev.disabled = slideNumber === 1;
+  slideNext.disabled = slideNumber === doc.numPages;
+  slideCanvas.setAttribute("aria-label", `Slide ${slideNumber}`);
+
+  if (!slideFull.hidden) drawFullSlide();
+  const page = await doc.getPage(slideNumber);
+  // as big as fits in the tab with the buttons still showing, sharp on a retina screen
+  const size = page.getViewport({ scale: 1 });
+  const width = slidesView.clientWidth || 640;
+  const controls = slidesView.querySelector<HTMLElement>(".slide-controls")!.offsetHeight + 14;
+  const tall = lectureSlides.clientHeight - 32 - controls;
+  const fit = Math.min(width / size.width, tall > 160 ? tall / size.height : Infinity);
+  const ratio = window.devicePixelRatio || 1;
+  const viewport = page.getViewport({ scale: fit * ratio });
+  slideRender?.cancel();
+  slideCanvas.width = Math.floor(viewport.width);
+  slideCanvas.height = Math.floor(viewport.height);
+  slideCanvas.style.width = `${Math.floor(size.width * fit)}px`;
+  slideCanvas.style.height = `${Math.floor(size.height * fit)}px`;
+  const render = page.render({ canvas: slideCanvas, viewport });
+  slideRender = render;
+  try {
+    await render.promise;
+  } catch {
+    // cancelled by a newer slide, which draws itself
+  }
+  if (slideRender === render) slideRender = null;
+}
+
+// --- a slide clicked big: over the whole window, as large as it fits, and zoomable ---
+
+const slideFull = document.querySelector<HTMLElement>("#slide-full")!;
+const slideFullScroll = document.querySelector<HTMLElement>("#slide-full-scroll")!;
+const slideFullCanvas = document.querySelector<HTMLCanvasElement>("#slide-full-canvas")!;
+const slideFullCount = document.querySelector<HTMLElement>("#slide-full-count")!;
+const zoomOut = document.querySelector<HTMLButtonElement>("#slide-zoom-out")!;
+const zoomIn = document.querySelector<HTMLButtonElement>("#slide-zoom-in")!;
+const zoomLevel = document.querySelector<HTMLButtonElement>("#slide-zoom-level")!;
+let fullRender: RenderTask | null = null;
+// it lives on the page itself, so nothing in the sidebar or the top bar can sit over it
+document.body.append(slideFull);
+
+// 1 is the whole slide fitting the window, 5 is as close as it goes
+let fullZoom = 1;
+const MOST_ZOOM = 5;
+const ZOOM_STEPS = [1, 1.5, 2, 3, 4, 5];
+// the slide's size at zoom 1, in screen pixels per pdf point
+let fullFit = 1;
+let fullPageSize = { width: 0, height: 0 };
+// webkit won't draw a canvas past ~16 million pixels, so very close zooms draw a bit softer
+const MOST_CANVAS_PIXELS = 16_000_000;
+
+function fitFullSlide() {
+  const box = slideFullScroll.getBoundingClientRect();
+  fullFit = Math.min((box.width - 48) / fullPageSize.width, (box.height - 24) / fullPageSize.height);
+}
+
+// sizes the slide on screen right away (a little blurry until it's drawn again)
+function sizeFullSlide() {
+  const scale = fullFit * fullZoom;
+  slideFullCanvas.style.width = `${Math.floor(fullPageSize.width * scale)}px`;
+  slideFullCanvas.style.height = `${Math.floor(fullPageSize.height * scale)}px`;
+  slideFull.classList.toggle("zoomed", fullZoom > 1);
+  zoomLevel.textContent = `${Math.round(fullZoom * 100)}%`;
+  zoomOut.disabled = fullZoom <= 1;
+  zoomIn.disabled = fullZoom >= MOST_ZOOM;
+}
+
+async function drawFullSlide() {
+  if (!slideDeck || slideFull.hidden) return;
+  const { doc } = slideDeck;
+  const number = slideNumber;
+  slideFullCount.textContent = `${number} of ${doc.numPages}`;
+  (slideFull.querySelector("#slide-full-prev") as HTMLButtonElement).disabled = number === 1;
+  (slideFull.querySelector("#slide-full-next") as HTMLButtonElement).disabled = number === doc.numPages;
+  slideFullCanvas.setAttribute("aria-label", `Slide ${number}`);
+
+  const page = await doc.getPage(number);
+  if (number !== slideNumber || slideFull.hidden) return;
+  fullPageSize = page.getViewport({ scale: 1 });
+  fitFullSlide();
+  sizeFullSlide();
+
+  const scale = fullFit * fullZoom;
+  const cssPixels = fullPageSize.width * fullPageSize.height * scale * scale;
+  const ratio = Math.min(window.devicePixelRatio || 1, Math.sqrt(MOST_CANVAS_PIXELS / cssPixels));
+  const viewport = page.getViewport({ scale: scale * ratio });
+  fullRender?.cancel();
+  // drawn off screen first, then swapped in, so zooming never flashes blank
+  const drawing = document.createElement("canvas");
+  drawing.width = Math.floor(viewport.width);
+  drawing.height = Math.floor(viewport.height);
+  const render = page.render({ canvas: drawing, viewport });
+  fullRender = render;
+  try {
+    await render.promise;
+  } catch {
+    // a newer slide or zoom took over
+    return;
+  }
+  if (fullRender !== render) return;
+  fullRender = null;
+  slideFullCanvas.width = drawing.width;
+  slideFullCanvas.height = drawing.height;
+  slideFullCanvas.getContext("2d")!.drawImage(drawing, 0, 0);
+}
+
+// zooms toward a point on screen (where the fingers are, or the middle for the buttons)
+let sharpenLater = 0;
+function setZoom(next: number, at?: { x: number; y: number }) {
+  next = Math.min(Math.max(1, next), MOST_ZOOM);
+  if (Math.abs(next - fullZoom) < 0.001 || !fullPageSize.width) return;
+  const box = slideFullScroll.getBoundingClientRect();
+  const point = at ?? { x: box.left + box.width / 2, y: box.top + box.height / 2 };
+  const before = slideFullCanvas.getBoundingClientRect();
+  const across = (point.x - before.left) / before.width;
+  const down = (point.y - before.top) / before.height;
+
+  fullZoom = next;
+  sizeFullSlide();
+  // keep the same spot of the slide under the fingers
+  const after = slideFullCanvas.getBoundingClientRect();
+  slideFullScroll.scrollLeft += after.left + across * after.width - point.x;
+  slideFullScroll.scrollTop += after.top + down * after.height - point.y;
+
+  clearTimeout(sharpenLater);
+  sharpenLater = window.setTimeout(() => drawFullSlide(), 160);
+}
+
+function stepZoom(direction: 1 | -1) {
+  const steps = direction > 0 ? ZOOM_STEPS : [...ZOOM_STEPS].reverse();
+  const next = steps.find((step) => (direction > 0 ? step > fullZoom + 0.01 : step < fullZoom - 0.01));
+  setZoom(next ?? (direction > 0 ? MOST_ZOOM : 1));
+}
+
+function openFullSlide() {
+  if (!slideDeck) return;
+  fullZoom = 1;
+  slideFull.hidden = false;
+  drawFullSlide();
+  // focus goes to the view itself (no ring on Done), so keys reach it
+  slideFull.focus();
+}
+
+function closeFullSlide() {
+  if (slideFull.hidden) return;
+  slideFull.hidden = true;
+  fullRender?.cancel();
+  clearTimeout(sharpenLater);
+  document.querySelector<HTMLButtonElement>("#slide-stage")!.focus();
+}
+
+document.querySelector("#slide-stage")!.addEventListener("click", openFullSlide);
+document.querySelector("#slide-full-close")!.addEventListener("click", closeFullSlide);
+document.querySelector("#slide-full-prev")!.addEventListener("click", () => goToSlide(slideNumber - 1));
+document.querySelector("#slide-full-next")!.addEventListener("click", () => goToSlide(slideNumber + 1));
+zoomIn.addEventListener("click", () => stepZoom(1));
+zoomOut.addEventListener("click", () => stepZoom(-1));
+zoomLevel.addEventListener("click", () => setZoom(1));
+
+// pinching on the trackpad: chrome-style webviews send it as a wheel with ctrl held,
+// safari's webkit sends gesture events with a scale
+slideFullScroll.addEventListener(
+  "wheel",
+  (event) => {
+    if (!event.ctrlKey) return;
+    event.preventDefault();
+    setZoom(fullZoom * Math.exp(-event.deltaY * 0.01), { x: event.clientX, y: event.clientY });
+  },
+  { passive: false },
+);
+
+type PinchEvent = Event & { scale: number; clientX: number; clientY: number };
+let pinchStart = 1;
+slideFull.addEventListener("gesturestart", (event) => {
+  event.preventDefault();
+  pinchStart = fullZoom;
+});
+slideFull.addEventListener("gesturechange", (event) => {
+  event.preventDefault();
+  const pinch = event as PinchEvent;
+  setZoom(pinchStart * pinch.scale, { x: pinch.clientX, y: pinch.clientY });
+});
+slideFull.addEventListener("gestureend", (event) => event.preventDefault());
+
+// zoomed in, the slide can be dragged around with the mouse (two fingers scroll it too)
+let panning: { x: number; y: number; left: number; top: number; moved: boolean } | null = null;
+let justPanned = false;
+slideFullCanvas.addEventListener("pointerdown", (event) => {
+  if (fullZoom <= 1 || event.button !== 0) return;
+  panning = { x: event.clientX, y: event.clientY, left: slideFullScroll.scrollLeft, top: slideFullScroll.scrollTop, moved: false };
+  slideFullCanvas.setPointerCapture(event.pointerId);
+  slideFull.classList.add("panning");
+});
+slideFullCanvas.addEventListener("pointermove", (event) => {
+  if (!panning) return;
+  const dx = event.clientX - panning.x;
+  const dy = event.clientY - panning.y;
+  if (Math.abs(dx) + Math.abs(dy) > 4) panning.moved = true;
+  slideFullScroll.scrollLeft = panning.left - dx;
+  slideFullScroll.scrollTop = panning.top - dy;
+});
+const stopPanning = () => {
+  justPanned = panning?.moved ?? false;
+  panning = null;
+  slideFull.classList.remove("panning");
+};
+slideFullCanvas.addEventListener("pointerup", stopPanning);
+slideFullCanvas.addEventListener("pointercancel", stopPanning);
+
+// clicking the dark around the slide closes it. so does clicking the slide, unless it's zoomed in
+slideFull.addEventListener("click", (event) => {
+  const target = event.target as HTMLElement;
+  if (target.closest(".slide-full-bar")) return;
+  if (justPanned) {
+    justPanned = false;
+    return;
+  }
+  if (target === slideFullCanvas && fullZoom > 1) return;
+  closeFullSlide();
+});
+
+document.addEventListener("keydown", (event) => {
+  if (slideFull.hidden) return;
+  // Tab stays on the big view's own buttons, nothing behind it
+  if (event.key === "Tab") {
+    const buttons = [...slideFull.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
+    const at = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    const next = event.shiftKey ? (at <= 0 ? buttons.length - 1 : at - 1) : (at + 1) % buttons.length;
+    event.preventDefault();
+    buttons[next]?.focus();
+    return;
+  }
+  // cmd + and cmd - zoom, cmd 0 fits it again
+  if (event.metaKey && (event.key === "=" || event.key === "+")) {
+    event.preventDefault();
+    stepZoom(1);
+  } else if (event.metaKey && event.key === "-") {
+    event.preventDefault();
+    stepZoom(-1);
+  } else if (event.metaKey && event.key === "0") {
+    event.preventDefault();
+    setZoom(1);
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    closeFullSlide();
+  } else if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+    // the Slides tab's own handler does the flipping, this just keeps it from doing anything else
+    if (view !== "slides") goToSlide(slideNumber + (event.key === "ArrowRight" ? 1 : -1));
+  }
+});
+
+function goToSlide(number: number) {
+  if (!slideDeck) return;
+  const next = Math.min(Math.max(1, number), slideDeck.doc.numPages);
+  if (next === slideNumber) return;
+  slideNumber = next;
+  // a new slide starts out fitting the window again
+  fullZoom = 1;
+  slideFullScroll.scrollTo(0, 0);
+  drawSlide();
+}
+
+slidePrev.addEventListener("click", () => goToSlide(slideNumber - 1));
+slideNext.addEventListener("click", () => goToSlide(slideNumber + 1));
+
+// a resized window redraws the slide at the new width
+let slideResize = 0;
+window.addEventListener("resize", () => {
+  clearTimeout(slideResize);
+  slideResize = window.setTimeout(() => {
+    drawSlide();
+    drawFullSlide();
+  }, 150);
+});
+
+// Add slides and Replace pick a PDF with the Mac's open panel
+document.querySelector("#slides-add")!.addEventListener("click", () => slidesInput.click());
+document.querySelector("#slides-replace")!.addEventListener("click", () => slidesInput.click());
+
+slidesInput.addEventListener("change", async () => {
+  const pdf = slidesInput.files?.[0];
+  slidesInput.value = "";
+  const path = currentPath;
+  if (!pdf || !path) return;
+  try {
+    const bytes = new Uint8Array(await pdf.arrayBuffer());
+    await invoke("attach_slides_data", bytes, { headers: { lecture: encodeURIComponent(path) } });
+    slidesAdded(path, pdf.name);
+  } catch (error) {
+    statusText.textContent = String(error);
+  }
+});
+
+document.querySelector("#slides-remove")!.addEventListener("click", async () => {
+  const path = currentPath;
+  if (!path) return;
+  try {
+    await invoke("remove_slides", { path });
+    statusText.textContent = "Slides moved to the Trash";
+    closeSlideDeck();
+    await loadSlides(path);
+  } catch (error) {
+    statusText.textContent = String(error);
+  }
+});
+
+async function slidesAdded(path: string, name: string) {
+  statusText.textContent = `Added ${name}`;
+  slidesVersion++;
+  closeSlideDeck();
+  if (path !== currentPath) return;
+  await loadSlides(path);
+  showView("slides");
+}
+
+// a PDF dropped on the window goes to the open lecture
+async function attachDroppedSlides(source: string) {
+  const path = currentPath;
+  if (!path) return;
+  try {
+    await invoke("attach_slides", { path, source });
+    slidesAdded(path, source.split("/").pop() ?? "the slides");
+  } catch (error) {
+    statusText.textContent = String(error);
+  }
 }
 
 // --- the ⚠: numbers in the notes or on a card that weren't said in class ---
@@ -3962,9 +4400,24 @@ function whyNotImport() {
   return null;
 }
 
+// a drop of only PDFs is slides for the open lecture, anything else is lectures to import
+const isPdf = (file: string) => file.toLowerCase().endsWith(".pdf");
+let droppingSlides = false;
+
 getCurrentWebview().onDragDropEvent((event) => {
   const drop = event.payload;
   if (drop.type === "enter") {
+    // a slide open big would hide the drop message
+    closeFullSlide();
+    droppingSlides = drop.paths.length > 0 && drop.paths.every(isPdf);
+    if (droppingSlides) {
+      const open = currentPath && !playback.hidden;
+      dropTitle.textContent = open ? "Drop to add these slides" : "Open a lecture to add its slides";
+      dropWhere.textContent = open ? `To ${lectureTitle.textContent || "this lecture"}` : "";
+      dropOverlay.classList.toggle("blocked", !open);
+      dropOverlay.hidden = false;
+      return;
+    }
     const blocked = whyNotImport();
     dropTitle.textContent = blocked ?? "Drop to add as a lecture";
     const place = recordInto.value;
@@ -3975,6 +4428,10 @@ getCurrentWebview().onDragDropEvent((event) => {
     dropOverlay.hidden = true;
   } else if (drop.type === "drop") {
     dropOverlay.hidden = true;
+    if (droppingSlides) {
+      if (currentPath && !playback.hidden) attachDroppedSlides(drop.paths[0]);
+      return;
+    }
     importFiles(drop.paths);
   }
 });

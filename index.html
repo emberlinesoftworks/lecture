@@ -305,7 +305,57 @@
           </section>
           <div id="view-switch" class="view-switch" role="tablist" aria-label="Show" hidden>
             <button type="button" role="tab" aria-selected="true" data-view="transcript">Transcript</button>
-            <button type="button" role="tab" aria-selected="false" data-view="notes">Notes</button>
+            <button type="button" role="tab" aria-selected="false" data-view="notes" hidden>Notes</button>
+            <button type="button" role="tab" aria-selected="false" data-view="slides">Slides</button>
+          </div>
+          <!-- the professor's PDF for this lecture -->
+          <section id="lecture-slides" class="lecture-slides" hidden>
+            <div id="slides-empty" class="slides-empty" hidden>
+              <p>No slides for this lecture yet. Add the PDF your professor posted, or drop it on the window.</p>
+              <button id="slides-add" class="export-button" type="button">Add slides</button>
+            </div>
+            <div id="slides-view" class="slides-view" hidden>
+              <button id="slide-stage" class="slide-stage" type="button" title="Click to make it bigger">
+                <canvas id="slide-canvas" role="img"></canvas>
+              </button>
+              <div class="slide-controls">
+                <button id="slide-prev" class="icon-button" type="button" aria-label="Previous slide">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+                </button>
+                <span id="slide-count" class="slide-count"></span>
+                <button id="slide-next" class="icon-button" type="button" aria-label="Next slide">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+                </button>
+                <span class="slide-controls-gap"></span>
+                <button id="slides-replace" class="text-button" type="button">Replace</button>
+                <button id="slides-remove" class="text-button" type="button">Remove</button>
+              </div>
+            </div>
+            <input id="slides-input" type="file" accept="application/pdf,.pdf" hidden />
+          </section>
+          <!-- a slide clicked big, over the whole window -->
+          <div id="slide-full" class="slide-full" role="dialog" aria-modal="true" aria-label="Slide" tabindex="-1" hidden>
+            <div id="slide-full-scroll" class="slide-full-scroll">
+              <canvas id="slide-full-canvas" role="img"></canvas>
+            </div>
+            <div class="slide-full-bar">
+              <button id="slide-full-prev" class="icon-button" type="button" aria-label="Previous slide">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+              </button>
+              <span id="slide-full-count" class="slide-count"></span>
+              <button id="slide-full-next" class="icon-button" type="button" aria-label="Next slide">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+              </button>
+              <span class="slide-full-gap"></span>
+              <button id="slide-zoom-out" class="icon-button" type="button" aria-label="Zoom out" title="Zoom out (⌘−)">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6" fill="none" stroke="currentColor" stroke-width="2" /><path d="M15 15l5 5 M7.5 10.5h6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" /></svg>
+              </button>
+              <button id="slide-zoom-level" class="zoom-level" type="button" title="Fit the window (⌘0)">100%</button>
+              <button id="slide-zoom-in" class="icon-button" type="button" aria-label="Zoom in" title="Zoom in (⌘+)">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6" fill="none" stroke="currentColor" stroke-width="2" /><path d="M15 15l5 5 M7.5 10.5h6 M10.5 7.5v6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" /></svg>
+              </button>
+              <button id="slide-full-close" class="text-button" type="button">Done</button>
+            </div>
           </div>
           <section id="lecture-notes" class="lecture-notes" hidden>
             <div class="note-styles" role="radiogroup" aria-label="How detailed">

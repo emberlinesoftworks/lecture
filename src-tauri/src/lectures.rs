@@ -53,6 +53,39 @@ pub fn load_transcript(wav_path: &Path) -> Result<Transcript, String> {
 
 // moves a lecture and everything saved with it (transcript, marks, exports) to the Trash,
 // so it can still be put back from Finder if it was a mistake
+// --- slides: the professor's PDF, kept next to the recording as <stem>.slides.pdf ---
+
+// biggest PDF we'll take. a long deck with photos is tens of MB, this is plenty
+const MOST_SLIDES_BYTES: usize = 300 * 1024 * 1024;
+
+pub fn slides_file(wav_path: &Path) -> PathBuf {
+    wav_path.with_extension("slides.pdf")
+}
+
+// saves the PDF with the lecture, over any slides it had (those go to the Trash first)
+pub fn save_slides(wav_path: &Path, pdf: &[u8]) -> Result<PathBuf, String> {
+    if !pdf.starts_with(b"%PDF") {
+        return Err("That isn't a PDF".into());
+    }
+    if pdf.len() > MOST_SLIDES_BYTES {
+        return Err("That PDF is too big (over 300 MB)".into());
+    }
+    let slides = slides_file(wav_path);
+    if slides.exists() {
+        move_to_trash(&slides)?;
+    }
+    fs::write(&slides, pdf).map_err(|e| e.to_string())?;
+    Ok(slides)
+}
+
+pub fn remove_slides(wav_path: &Path) -> Result<(), String> {
+    let slides = slides_file(wav_path);
+    if slides.exists() {
+        move_to_trash(&slides)?;
+    }
+    Ok(())
+}
+
 pub fn delete_lecture(wav_path: &Path) -> Result<(), String> {
     for file in saved_with(wav_path) {
         move_to_trash(&file)?;
@@ -69,6 +102,7 @@ fn saved_with(wav_path: &Path) -> Vec<PathBuf> {
         wav_path.with_extension("before.json"),
         wav_path.with_extension("original.json"),
         wav_path.with_extension("md"),
+        wav_path.with_extension("slides.pdf"),
         wav_path.to_path_buf(),
     ]
     .into_iter()
@@ -558,6 +592,32 @@ mod tests {
         fs::write(wav.with_extension("json"), serde_json::to_string(&transcript).unwrap()).unwrap();
         fs::write(wav.with_extension("marks.json"), "[]").unwrap();
         wav
+    }
+
+    #[test]
+    fn slides_are_saved_moved_and_deleted_with_the_lecture() {
+        let folder = std::env::temp_dir().join(format!("slides-test-{}", std::process::id()));
+        let other = folder.join("Math 172");
+        fs::create_dir_all(&other).unwrap();
+        let wav = folder.join("lecture-100.wav");
+        fs::write(&wav, b"RIFF").unwrap();
+
+        assert!(save_slides(&wav, b"not a pdf").is_err());
+        let slides = save_slides(&wav, b"%PDF-1.7 one").unwrap();
+        assert_eq!(slides, folder.join("lecture-100.slides.pdf"));
+        // a second PDF replaces the first
+        save_slides(&wav, b"%PDF-1.7 two").unwrap();
+        assert_eq!(fs::read(&slides).unwrap(), b"%PDF-1.7 two");
+
+        let moved = move_lecture(&wav, &other).unwrap();
+        assert!(slides_file(&moved).exists());
+        assert!(!slides.exists());
+
+        remove_slides(&moved).unwrap();
+        assert!(!slides_file(&moved).exists());
+        // removing when there are none is fine
+        remove_slides(&moved).unwrap();
+        fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

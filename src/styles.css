@@ -2280,6 +2280,16 @@ body.dragging-lecture * {
   mask-image: linear-gradient(to bottom, black calc(100% - 32px), transparent);
 }
 
+/* and the slides, so a tall slide or a short window can still be scrolled */
+.reviewing .lecture-slides {
+  flex: 1;
+  min-height: 0;
+  margin: 0 -12px;
+  padding: 8px 12px 24px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
 /* same on a course page: the boxes stay at the top, the list of fixes scrolls */
 .app:has(> .course-page:not([hidden])) {
   overflow: hidden;
@@ -3338,4 +3348,170 @@ body[data-page="lectures"].reviewing .playback {
 
 .top-mark:active {
   transform: scale(0.96);
+}
+
+/* --- Slides tab --- */
+
+.lecture-slides[hidden],
+.slides-empty[hidden],
+.slides-view[hidden] {
+  display: none;
+}
+
+.lecture-slides {
+  padding: 8px 0 24px;
+}
+
+.slides-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 14px;
+  color: var(--text-muted);
+}
+
+.slides-empty p {
+  margin: 0;
+  max-width: 52ch;
+  line-height: 1.55;
+}
+
+.slides-view {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+/* slides are white pages, so they keep their own colors in dark mode */
+.slide-stage {
+  align-self: center;
+  max-width: 100%;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #ffffff;
+  line-height: 0;
+}
+
+#slide-canvas {
+  display: block;
+  max-width: 100%;
+}
+
+.slide-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.slide-count {
+  min-width: 64px;
+  color: var(--text-muted);
+  font-size: 13.5px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.slide-controls-gap {
+  flex: 1;
+}
+
+/* the slide in the tab is a button you click to see it big */
+button.slide-stage {
+  padding: 0;
+  font: inherit;
+  cursor: zoom-in;
+}
+
+button.slide-stage:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+/* a slide clicked big covers the whole window */
+.slide-full {
+  position: fixed;
+  inset: 0;
+  /* over every popup, under only the drop overlay (dropping a new PDF still works) */
+  z-index: 90;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 0 0 20px;
+  background: color-mix(in srgb, #000 88%, transparent);
+}
+
+.slide-full[hidden] {
+  display: none;
+}
+
+.slide-full:focus {
+  outline: none;
+}
+
+/* the slide sits in the middle, and scrolls once it's zoomed bigger than the window */
+.slide-full-scroll {
+  display: flex;
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  padding: 24px 24px 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  cursor: zoom-out;
+}
+
+#slide-full-canvas {
+  display: block;
+  flex: none;
+  margin: auto;
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.slide-full.zoomed #slide-full-canvas {
+  cursor: grab;
+}
+
+.slide-full.panning #slide-full-canvas {
+  cursor: grabbing;
+}
+
+.slide-full-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px 4px 4px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+}
+
+.slide-full-gap {
+  width: 1px;
+  height: 18px;
+  margin: 0 4px;
+  background: var(--line);
+}
+
+.zoom-level {
+  min-width: 52px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.zoom-level:hover {
+  color: var(--text);
+}
+
+.slide-full-bar .text-button {
+  margin-left: 6px;
 }

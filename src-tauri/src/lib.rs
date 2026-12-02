@@ -373,6 +373,64 @@ async fn retranscribe(app: tauri::AppHandle, path: String) -> Result<Transcript,
     Ok(transcript)
 }
 
+// --- slides ---
+
+// where the lecture's slides are, if it has any. the window loads them through the asset protocol
+#[tauri::command]
+fn lecture_slides(app: tauri::AppHandle, path: String) -> Result<Option<String>, String> {
+    let slides = lectures::slides_file(&lecture_file(&app, &path)?);
+    Ok(slides.exists().then(|| slides.display().to_string()))
+}
+
+// a PDF dropped on the window: copied in, the original is left where it was
+#[tauri::command]
+fn attach_slides(app: tauri::AppHandle, path: String, source: String) -> Result<String, String> {
+    let wav_path = lecture_file(&app, &path)?;
+    let pdf = std::fs::read(&source).map_err(|_| "Couldn't read that file".to_string())?;
+    Ok(lectures::save_slides(&wav_path, &pdf)?.display().to_string())
+}
+
+// a PDF picked with Add slides: the window only has its bytes, so they come as the raw body,
+// with the lecture in a header (a JSON array of every byte would be huge)
+#[tauri::command]
+fn attach_slides_data(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<String, String> {
+    let tauri::ipc::InvokeBody::Raw(pdf) = request.body() else {
+        return Err("The slides didn't come through".into());
+    };
+    let path = request
+        .headers()
+        .get("lecture")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| urlencoding_decode(value))
+        .ok_or("Which lecture are these slides for?")?;
+    let wav_path = lecture_file(&app, &path)?;
+    Ok(lectures::save_slides(&wav_path, pdf)?.display().to_string())
+}
+
+#[tauri::command]
+fn remove_slides(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    lectures::remove_slides(&lecture_file(&app, &path)?)
+}
+
+// the header is encodeURIComponent'd, so a path with spaces or accents survives
+fn urlencoding_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Some(byte) = text.get(i + 1..i + 3).and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 #[tauri::command]
 fn delete_lecture(app: tauri::AppHandle, path: String) -> Result<(), String> {
     lectures::delete_lecture(&lecture_file(&app, &path)?)
@@ -801,6 +859,10 @@ fn start(context: tauri::Context<tauri::Wry>, pro_features: Option<tauri::plugin
             transcribe,
             retranscribe,
             cancel_transcribing,
+            lecture_slides,
+            attach_slides,
+            attach_slides_data,
+            remove_slides,
             delete_lecture,
             change_back_fix,
             fix_word,
@@ -839,4 +901,18 @@ fn start(context: tauri::Context<tauri::Wry>, pro_features: Option<tauri::plugin
         ])
         .run(context)
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod slides_header_tests {
+    use super::urlencoding_decode;
+
+    #[test]
+    fn decodes_the_lecture_header() {
+        assert_eq!(urlencoding_decode("%2FUsers%2Fme%2FMath%20172%2Flecture-1.wav"), "/Users/me/Math 172/lecture-1.wav");
+        assert_eq!(urlencoding_decode("caf%C3%A9"), "café");
+        // a stray % or a bad pair is kept as it is
+        assert_eq!(urlencoding_decode("100%"), "100%");
+        assert_eq!(urlencoding_decode("%zz"), "%zz");
+    }
 }
