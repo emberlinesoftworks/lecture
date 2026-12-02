@@ -2015,6 +2015,11 @@ async function pdfjs() {
 async function loadSlides(path: string) {
   closeFullSlide();
   slidesFile = null;
+  // a new lecture, new slides or a new transcript: the times get worked out again
+  slideTimes = null;
+  slideTimesKey = null;
+  slidesFollow = true;
+  slidesUnreadable = false;
   slideNumber = 1;
   try {
     slidesFile = await invoke<string | null>("lecture_slides", { path });
@@ -2048,6 +2053,9 @@ async function drawSlides() {
       slideDeck = { file, task, doc };
     }
     await drawSlide();
+    syncSlides();
+    // coming back to the tab mid-lecture opens on the slide that's up now
+    followTheLecture();
   } catch (error) {
     slidesView.hidden = true;
     slidesEmpty.hidden = false;
@@ -2063,6 +2071,7 @@ async function drawSlide() {
   slidePrev.disabled = slideNumber === 1;
   slideNext.disabled = slideNumber === doc.numPages;
   slideCanvas.setAttribute("aria-label", `Slide ${slideNumber}`);
+  drawSaid();
 
   if (!slideFull.hidden) drawFullSlide();
   const page = await doc.getPage(slideNumber);
@@ -2070,8 +2079,11 @@ async function drawSlide() {
   const size = page.getViewport({ scale: 1 });
   const width = slidesView.clientWidth || 640;
   const controls = slidesView.querySelector<HTMLElement>(".slide-controls")!.offsetHeight + 14;
-  const tall = lectureSlides.clientHeight - 32 - controls;
-  const fit = Math.min(width / size.width, tall > 160 ? tall / size.height : Infinity);
+  // with the lines said under it, the slide leaves room for a few of them
+  const room = lectureSlides.clientHeight - 32 - controls;
+  const tall = slideTimes?.some((time) => time !== null) ? room * 0.62 : room;
+  // never smaller than readable: in a short window the tab scrolls instead
+  const fit = Math.min(width / size.width, Math.max(tall, 180) / size.height);
   const ratio = window.devicePixelRatio || 1;
   const viewport = page.getViewport({ scale: fit * ratio });
   slideRender?.cancel();
@@ -2312,9 +2324,15 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
-function goToSlide(number: number) {
+// flipping by hand stops the slides following the recording, until Follow the lecture,
+// play, or a line is clicked
+function goToSlide(number: number, byHand = true) {
   if (!slideDeck) return;
   const next = Math.min(Math.max(1, number), slideDeck.doc.numPages);
+  if (byHand && slideTimes && next !== slideNumber) {
+    slidesFollow = false;
+    updateFollowButton();
+  }
   if (next === slideNumber) return;
   slideNumber = next;
   // a new slide starts out fitting the window again
@@ -2385,6 +2403,190 @@ async function attachDroppedSlides(source: string) {
     slidesAdded(path, source.split("/").pop() ?? "the slides");
   } catch (error) {
     statusText.textContent = String(error);
+  }
+}
+
+// --- slides that follow the lecture (Pro): which slide was up when, and what was said ---
+
+// for each slide, when it went up (ms into the recording), or null if it couldn't be placed.
+// null altogether while it's being worked out, or without Pro
+let slideTimes: (number | null)[] | null = null;
+let slideTimesKey: string | null = null;
+let slidesFollow = true;
+// scanned slides (pictures of text) have no words to go by
+let slidesUnreadable = false;
+const slideSaid = document.querySelector<HTMLElement>("#slide-said")!;
+const slidesFollowButton = document.querySelector<HTMLButtonElement>("#slides-follow")!;
+
+// reads the words off every slide and asks Pro when each one went up
+async function syncSlides() {
+  const path = currentPath;
+  const deck = slideDeck;
+  if (!proNames || !path || !deck) return;
+  const key = `${path}|${deck.file}|${slidesVersion}`;
+  if (slideTimesKey === key) return;
+  slideTimesKey = key;
+  try {
+    const slides: string[] = [];
+    for (let number = 1; number <= deck.doc.numPages; number++) {
+      const page = await deck.doc.getPage(number);
+      const content = await page.getTextContent();
+      slides.push(content.items.map((item) => ("str" in item ? item.str : "")).join(" "));
+    }
+    if (slides.every((slide) => !slide.trim())) {
+      slidesUnreadable = true;
+      drawSaid();
+      return;
+    }
+    const times = await invoke<(number | null)[]>("plugin:lecture-pro|slide_times", { path, slides });
+    // another lecture or other slides may have come along while it read
+    if (slideTimesKey !== key) return;
+    slideTimes = times;
+  } catch {
+    if (slideTimesKey !== key) return;
+    slideTimes = null;
+  }
+  followTheLecture();
+  drawSlide();
+}
+
+// the slide that was up at this point in the recording (counting from 1), if any was placed by then
+function slideAt(ms: number): number | null {
+  if (!slideTimes) return null;
+  let found: number | null = null;
+  slideTimes.forEach((time, index) => {
+    if (time !== null && time <= ms) found = index + 1;
+  });
+  return found;
+}
+
+// when the slide after this one went up, so its lines stop there
+function slideEnds(number: number): number {
+  for (const time of slideTimes?.slice(number) ?? []) {
+    if (time !== null) return time;
+  }
+  return Infinity;
+}
+
+function followTheLecture() {
+  if (!slideTimes || !slidesFollow || view !== "slides") return;
+  const number = slideAt(player.currentTime * 1000);
+  if (number !== null && number !== slideNumber) goToSlide(number, false);
+  else markSaidLine();
+}
+
+function updateFollowButton() {
+  slidesFollowButton.hidden = slidesFollow || !slideTimes?.some((time) => time !== null);
+}
+
+slidesFollowButton.addEventListener("click", () => {
+  slidesFollow = true;
+  updateFollowButton();
+  followTheLecture();
+});
+
+player.addEventListener("timeupdate", followTheLecture);
+player.addEventListener("seeked", followTheLecture);
+player.addEventListener("play", () => {
+  if (slidesFollow || !slideTimes) return;
+  slidesFollow = true;
+  updateFollowButton();
+  followTheLecture();
+});
+
+function playSlideFrom(ms: number) {
+  player.currentTime = ms / 1000;
+  slidesFollow = true;
+  updateFollowButton();
+  player.play();
+}
+
+// under the slide: when it went up, and the lines said while it was up
+function drawSaid() {
+  updateFollowButton();
+  slideSaid.replaceChildren();
+  if (slidesUnreadable) {
+    slideSaid.hidden = false;
+    slideSaid.append(saidNote("These slides are pictures, with no words Lecture can read, so they can't follow the recording. Flip through them with the arrows."));
+    return;
+  }
+  slideSaid.hidden = !slideTimes;
+  if (!slideTimes) return;
+
+  if (slideTimes.every((time) => time === null)) {
+    slideSaid.append(saidNote("These don't seem to go with this lecture: nothing on them matches what was talked about. You can still flip through them."));
+    return;
+  }
+
+  const time = slideTimes[slideNumber - 1];
+  if (time === null || time === undefined) {
+    // the closest placed slide before it, so there's still somewhere to start listening
+    const before = slideTimes.slice(0, slideNumber - 1).filter((time): time is number => time !== null).pop();
+    const note = saidNote("This slide didn't come up in what was said, or it's mostly a picture.");
+    if (before !== undefined) {
+      const around = document.createElement("button");
+      around.type = "button";
+      around.className = "text-button";
+      around.textContent = `Play from ${formatTime(before)}, the slide before`;
+      around.addEventListener("click", () => playSlideFrom(before));
+      note.append(" ", around);
+    }
+    slideSaid.append(note);
+    return;
+  }
+
+  const head = document.createElement("div");
+  head.className = "slide-said-head";
+  const when = document.createElement("span");
+  when.textContent = `Up at ${formatTime(time)}`;
+  const play = document.createElement("button");
+  play.type = "button";
+  play.className = "text-button";
+  play.textContent = "Play from here";
+  play.addEventListener("click", () => playSlideFrom(time));
+  head.append(when, play);
+
+  const list = document.createElement("ol");
+  list.className = "slide-said-lines";
+  const ends = slideEnds(slideNumber);
+  for (const segment of segments) {
+    if (segment.hidden || segment.start_ms < time || segment.start_ms >= ends) continue;
+    const item = document.createElement("li");
+    const line = document.createElement("button");
+    line.type = "button";
+    line.className = "slide-said-line";
+    line.dataset.start = String(segment.start_ms);
+    line.dataset.end = String(segment.end_ms);
+    const at = document.createElement("span");
+    at.className = "slide-said-time";
+    at.textContent = formatTime(segment.start_ms);
+    const words = document.createElement("span");
+    words.textContent = segment.text;
+    line.append(at, words);
+    line.addEventListener("click", () => playSlideFrom(segment.start_ms));
+    item.append(line);
+    list.append(item);
+  }
+  slideSaid.append(head, list);
+  markSaidLine();
+}
+
+function saidNote(text: string) {
+  const note = document.createElement("p");
+  note.className = "slide-said-note";
+  note.textContent = text;
+  return note;
+}
+
+// lights the line playing now, like the transcript does
+function markSaidLine() {
+  const now = player.currentTime * 1000;
+  for (const line of slideSaid.querySelectorAll<HTMLElement>(".slide-said-line")) {
+    const playing = now >= Number(line.dataset.start) && now < Number(line.dataset.end);
+    if (playing !== line.classList.contains("current")) {
+      line.classList.toggle("current", playing);
+      if (playing && slidesFollow && !player.paused) line.scrollIntoView({ block: "center", behavior: "smooth" });
+    }
   }
 }
 
