@@ -339,6 +339,54 @@ pub fn rename_place(root: &Path, path: &str, new_name: &str) -> Result<String, S
     Ok(new_path)
 }
 
+// moves a folder into a course or a top level folder (into: Some), or back out to the top (None).
+// returns its new path. courses stay at the top, and folders only go one level deep, so a folder
+// with folders inside it can only sit at the top. its lectures keep their order
+pub fn move_place(root: &Path, path: &str, into: Option<&str>) -> Result<String, String> {
+    let path = check_place(path)?;
+    let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+    let folder = root.join(&path);
+    if !folder.is_dir() {
+        return Err(format!("{name} isn't there anymore"));
+    }
+    let new_path = match into {
+        Some(into) => {
+            let into = check_place(into)?;
+            if into.contains('/') {
+                return Err("Folders only go one level deep".into());
+            }
+            if into == path {
+                return Ok(path);
+            }
+            if is_course(&folder) {
+                return Err(format!("{name} is a course, and courses stay at the top"));
+            }
+            if !subfolders(&folder).is_empty() {
+                return Err(format!("{name} has folders inside it, and folders only go one level deep"));
+            }
+            if !root.join(&into).is_dir() {
+                return Err(format!("{into} isn't there anymore"));
+            }
+            format!("{into}/{name}")
+        }
+        None => name.clone(),
+    };
+    if new_path == path {
+        return Ok(path);
+    }
+    if root.join(&new_path).exists() {
+        return Err(format!("There's already one called {name} in there"));
+    }
+    fs::rename(&folder, root.join(&new_path)).map_err(|e| e.to_string())?;
+
+    let mut order = load_order(root);
+    if let Some(files) = order.remove(&path) {
+        order.insert(new_path.clone(), files);
+    }
+    write_order(root, &order)?;
+    Ok(new_path)
+}
+
 // removes a course or folder. its lectures (and the ones in folders inside it) go up a level
 // first, so nothing gets deleted
 pub fn delete_place(root: &Path, path: &str) -> Result<(), String> {
@@ -896,5 +944,38 @@ mod tests {
         assert!(markdown.contains("[00:00] Today we talk about Coulomb's law."));
         assert!(markdown.contains("[00:06] **F equals k q1 q2 over r squared.**"));
         fs::remove_dir_all(folder).ok();
+    }
+
+    #[test]
+    fn folders_move_into_a_course_and_back_out() {
+        let root = std::env::temp_dir().join(format!("lecture-move-place-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        create_place(&root, None, "Math 172", true).unwrap();
+        create_place(&root, None, "Unit 6", false).unwrap();
+        fs::write(root.join("Unit 6/lecture-1.wav"), b"").unwrap();
+        save_order(&root, Some("Unit 6"), vec!["lecture-1.wav".into()]).unwrap();
+
+        assert_eq!(move_place(&root, "Unit 6", Some("Math 172")).unwrap(), "Math 172/Unit 6");
+        assert!(root.join("Math 172/Unit 6/lecture-1.wav").exists());
+        assert_eq!(load_order(&root).get("Math 172/Unit 6"), Some(&vec!["lecture-1.wav".to_string()]));
+
+        // a course stays at the top, and nothing goes two deep
+        create_place(&root, None, "Physics", true).unwrap();
+        assert!(move_place(&root, "Physics", Some("Math 172")).is_err());
+        create_place(&root, None, "Old", false).unwrap();
+        create_place(&root, Some("Old"), "Inside", false).unwrap();
+        assert!(move_place(&root, "Old", Some("Math 172")).is_err());
+        assert!(move_place(&root, "Old/Inside", Some("Math 172/Unit 6")).is_err());
+
+        // a name already taken in there
+        create_place(&root, None, "Homework", false).unwrap();
+        create_place(&root, Some("Math 172"), "Homework", false).unwrap();
+        assert!(move_place(&root, "Homework", Some("Math 172")).is_err());
+
+        // and back out to the top
+        assert_eq!(move_place(&root, "Math 172/Unit 6", None).unwrap(), "Unit 6");
+        assert!(root.join("Unit 6/lecture-1.wav").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }

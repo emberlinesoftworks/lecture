@@ -1532,7 +1532,34 @@ const waitingFor: Record<string, string> = {
   "after-transcribing": "Will suggest a name when transcribing is done",
   "after-others": "Will suggest a name next",
   paused: "Paused, will finish when your Mac is free",
+  // the helper takes a short break when the Mac warms up, then carries on by itself
+  cooling: "Cooling down for a moment, your Mac is warm",
 };
+
+// lectures too long for the model to read whole: their notes and flashcards only cover the
+// first part, and say so
+const tooLongLectures = new Set<string>();
+
+async function checkTooLong(path: string) {
+  try {
+    const tooLong = await invoke<boolean>("plugin:lecture-pro|lecture_too_long", { path });
+    if (tooLong === tooLongLectures.has(path)) return;
+    if (tooLong) tooLongLectures.add(path);
+    else tooLongLectures.delete(path);
+    if (path !== currentPath) return;
+    drawNotes();
+    drawCards();
+  } catch {
+    // an older Pro without it: nothing to say
+  }
+}
+
+function tooLongNote(what: string) {
+  const note = document.createElement("p");
+  note.className = "too-long-note";
+  note.textContent = `This lecture is long, so the ${what} only cover the first part of it (about the first 75 minutes).`;
+  return note;
+}
 
 const suggestNameButton = document.querySelector<HTMLButtonElement>("#suggest-name")!;
 const titleSuggestion = document.querySelector<HTMLElement>("#title-suggestion")!;
@@ -1866,6 +1893,7 @@ async function loadLectureNotes(path: string) {
     return;
   }
   loadFlashcards(path);
+  checkTooLong(path);
   try {
     const notes = await invoke<LectureNotes>("plugin:lecture-pro|lecture_notes", { path });
     // you may have opened another lecture while this was loading
@@ -1940,6 +1968,7 @@ function drawNotes() {
   const trouble = notesTrouble.get(key);
 
   if (notes) {
+    if (tooLongLectures.has(currentPath)) notesBody.append(tooLongNote("notes"));
     notesBody.append(...buildNotes(notes));
     flagNotes(currentPath, noteStyle, notes);
     return;
@@ -2035,7 +2064,10 @@ async function drawSlides() {
   const file = slidesFile;
   slidesEmpty.hidden = file !== null;
   slidesView.hidden = file === null;
-  if (!file) return;
+  if (!file) {
+    drawNearbySlides();
+    return;
+  }
 
   try {
     if (slideDeck?.file !== file) {
@@ -2394,6 +2426,46 @@ async function slidesAdded(path: string, name: string) {
   showView("slides");
 }
 
+// with no slides yet: the ones on other lectures nearby, one click to use them here too
+const slidesNearby = document.querySelector<HTMLElement>("#slides-nearby")!;
+type NearbySlides = { path: string; title: string | null; recorded_at: number; slides: string };
+
+async function drawNearbySlides() {
+  const path = currentPath;
+  slidesNearby.replaceChildren();
+  slidesNearby.hidden = true;
+  if (!path) return;
+  let nearby: NearbySlides[] = [];
+  try {
+    nearby = await invoke<NearbySlides[]>("slides_nearby", { path });
+  } catch {
+    return;
+  }
+  if (path !== currentPath || slidesFile !== null || nearby.length === 0) return;
+  const label = document.createElement("p");
+  label.className = "slides-nearby-label";
+  label.textContent = nearby.length === 1 ? "Or use the same slides as:" : "Or use the same slides as one of these:";
+  slidesNearby.append(label);
+  for (const other of nearby) {
+    const use = document.createElement("button");
+    use.type = "button";
+    use.className = "text-button slides-nearby-button";
+    const name = other.title ?? formatDate(other.recorded_at);
+    use.textContent = name;
+    use.title = `Use the slides from ${name}`;
+    use.addEventListener("click", async () => {
+      try {
+        await invoke("attach_slides", { path, source: other.slides });
+        slidesAdded(path, `the slides from ${name}`);
+      } catch (error) {
+        statusText.textContent = String(error);
+      }
+    });
+    slidesNearby.append(use);
+  }
+  slidesNearby.hidden = false;
+}
+
 // a PDF dropped on the window goes to the open lecture
 async function attachDroppedSlides(source: string) {
   const path = currentPath;
@@ -2729,6 +2801,7 @@ listen<[string, NoteStyle, string]>("notes-waiting", (event) => {
 listen<[string, NoteStyle]>("notes-ready", (event) => {
   if (!proNames) return;
   const [path, style] = event.payload;
+  checkTooLong(path);
   cancelling.delete(jobKey("notes", path, style));
   notesWriting.delete(writingKey(path, style));
   if (path === currentPath) loadLectureNotes(path);
@@ -2890,6 +2963,7 @@ function drawCards() {
   const stage = document.createElement("div");
   stage.className = "flashcard-stage";
   stage.append(flashcard);
+  if (tooLongLectures.has(path)) cardsBody.append(tooLongNote("flashcards"));
   cardsBody.append(stage, controls);
 
   // the answer gets the ⚠ if a number on it wasn't said
@@ -3115,6 +3189,7 @@ listen<[string, string]>("cards-waiting", (event) => {
 listen<string>("cards-ready", (event) => {
   if (!proNames) return;
   const path = event.payload;
+  checkTooLong(path);
   cancelling.delete(jobKey("cards", path));
   cardsMaking.delete(path);
   if (path === currentPath) loadFlashcards(path);
@@ -3297,6 +3372,10 @@ function buildEditableLecture(lecture: LectureSummary) {
 
   const remove = iconButton(icons.trash, `Delete ${name}`);
   askFirst(remove, "Delete?", async () => {
+    if (busyLectures.has(lecture.path)) {
+      statusText.textContent = "It's still transcribing. Cancel that first, or delete it when it's done";
+      return;
+    }
     await invoke("delete_lecture", { path: lecture.path });
     if (currentPath === lecture.path) forgetOpenLecture();
     statusText.textContent = "Moved to the Trash. You can put it back from the Trash in Finder";
@@ -3377,6 +3456,12 @@ function buildPlace(place: Place, lectures: LectureSummary[]) {
 
   const list = document.createElement("ul");
   list.className = "folder-lectures";
+
+  // in Edit, a plain folder can be dragged into a course or folder (courses stay at the top)
+  if (editing && !place.course) {
+    header.classList.add("draggable");
+    header.addEventListener("pointerdown", (event) => startFolderPress(event, header, place));
+  }
 
   if (editing) {
     // a folder inside, only from the top level (one level deep)
@@ -3658,6 +3743,10 @@ async function endDrag(drop: boolean) {
   const files = filesIn(list);
   current.row.classList.remove("drop-slot");
 
+  if (toFolder !== current.fromFolder && moveWhenDone(current.path, toFolder)) {
+    await refreshLectureList();
+    return;
+  }
   try {
     if (toFolder !== current.fromFolder) {
       const newPath = await invoke<string>("move_lecture", { path: current.path, folder: toFolder });
@@ -3697,7 +3786,119 @@ document.addEventListener("pointercancel", () => endDrag(false));
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && drag) endDrag(false);
 });
+// --- dragging a folder into a course or folder, or back out to the top ---
+
+type FolderDrag = {
+  header: HTMLElement;
+  place: Place;
+  startX: number;
+  startY: number;
+  offsetX: number;
+  offsetY: number;
+  pointerId: number;
+  ghost?: HTMLElement;
+  // where it would go: a top level course or folder, "" for the top, null for nowhere
+  into: string | null;
+};
+
+let folderDrag: FolderDrag | undefined;
+
+function startFolderPress(event: PointerEvent, header: HTMLElement, place: Place) {
+  if (event.button !== 0 || drag || folderDrag) return;
+  if ((event.target as HTMLElement).closest("select, input, .icon-button")) return;
+  const box = header.getBoundingClientRect();
+  folderDrag = {
+    header,
+    place,
+    startX: event.clientX,
+    startY: event.clientY,
+    offsetX: event.clientX - box.left,
+    offsetY: event.clientY - box.top,
+    pointerId: event.pointerId,
+    into: null,
+  };
+}
+
+// a top level course or folder under the mouse that it can go into, or the top itself
+function folderTarget(current: FolderDrag, x: number, y: number): string | null {
+  const under = document.elementFromPoint(x, y) as HTMLElement | null;
+  if (!under || !under.closest("#sidebar-scroll, .sidebar-scroll, #lecture-list")) return null;
+  const place = under.closest<HTMLElement>(".folder")?.dataset.folder;
+  const parent = current.place.path.includes("/") ? current.place.path.split("/")[0] : "";
+  if (!place) return parent ? "" : null;
+  const top = place.split("/")[0];
+  // its own spot, or inside itself
+  if (top === current.place.path || top === parent) return null;
+  return top;
+}
+
+function showFolderTarget(into: string | null) {
+  for (const header of lectureList.querySelectorAll(".folder-header.drop-target")) header.classList.remove("drop-target");
+  lectureList.classList.toggle("drop-target", into === "");
+  if (!into) return;
+  const folder = [...lectureList.querySelectorAll<HTMLElement>(".folder")].find((item) => item.dataset.folder === into);
+  folder?.querySelector(":scope > .folder-header")?.classList.add("drop-target");
+}
+
+document.addEventListener("pointermove", (event) => {
+  const current = folderDrag;
+  if (!current || event.pointerId !== current.pointerId) return;
+  if (!current.ghost) {
+    if (Math.hypot(event.clientX - current.startX, event.clientY - current.startY) < DRAG_START_DISTANCE) return;
+    const ghost = current.header.cloneNode(true) as HTMLElement;
+    ghost.classList.add("drag-ghost");
+    ghost.style.width = `${current.header.getBoundingClientRect().width}px`;
+    document.body.append(ghost);
+    current.ghost = ghost;
+    current.header.classList.add("drop-slot");
+    document.body.classList.add("dragging-lecture");
+  }
+  event.preventDefault();
+  // just under the pointer, so the course it's over (and its highlight) stays in view
+  current.ghost.style.transform = `translate(${event.clientX - current.offsetX + 12}px, ${event.clientY + 14}px)`;
+  current.ghost.style.pointerEvents = "none";
+  current.into = folderTarget(current, event.clientX, event.clientY);
+  showFolderTarget(current.into);
+});
+
+async function endFolderDrag(drop: boolean) {
+  const current = folderDrag;
+  folderDrag = undefined;
+  if (!current?.ghost) return;
+  swallowNextClick = true;
+  setTimeout(() => (swallowNextClick = false), 0);
+  current.ghost.remove();
+  current.header.classList.remove("drop-slot");
+  document.body.classList.remove("dragging-lecture");
+  showFolderTarget(null);
+  if (!drop || current.into === null) return;
+
+  const into = current.into || null;
+  try {
+    const moved = await invoke<string>("move_place", { path: current.place.path, into });
+    // it keeps being open or closed, and its course opens to show where it went
+    if (closedFolders.delete(current.place.path)) closedFolders.add(moved);
+    if (into) closedFolders.delete(into);
+    saveClosedFolders();
+    statusText.textContent = `Moved ${current.place.name} ${into ? `into ${into}` : "to the top"}`;
+  } catch (error) {
+    statusText.textContent = String(error);
+  }
+  await refreshLectureList();
+}
+
+document.addEventListener("pointerup", (event) => {
+  if (!folderDrag || event.pointerId !== folderDrag.pointerId) return;
+  if (folderDrag.ghost) endFolderDrag(true);
+  else folderDrag = undefined;
+});
+document.addEventListener("pointercancel", () => endFolderDrag(false));
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && folderDrag) endFolderDrag(false);
+});
+
 window.addEventListener("blur", () => {
+  if (folderDrag) endFolderDrag(false);
   if (drag) endDrag(false);
 });
 document.addEventListener(
@@ -3712,6 +3913,10 @@ document.addEventListener(
 );
 
 async function moveLecture(path: string, folder: string | null) {
+  if (moveWhenDone(path, folder)) {
+    await refreshLectureList();
+    return;
+  }
   try {
     const newPath = await invoke<string>("move_lecture", { path, folder });
     if (folder) closedFolders.delete(folder);
@@ -3959,6 +4164,7 @@ retranscribeButton.addEventListener("click", async () => {
   }
   const path = currentPath;
   retranscribing = path;
+  busyLectures.add(path);
   recordButton.disabled = true;
   showRetranscribeButton();
   statusText.textContent = "Transcribing this lecture again. A 75 minute class takes about 6 to 8 minutes";
@@ -3986,13 +4192,50 @@ retranscribeButton.addEventListener("click", async () => {
     retranscribing = "";
     recordButton.disabled = false;
     showRetranscribeButton();
+    await doneWith(path);
   }
 });
 
 // --- recording ---
 
 // only needed if it couldn't transcribe during class (like if the model wasn't installed yet)
+// --- lectures being transcribed can't move yet ---
+// the transcript is written next to the sound when it's done, so moving one mid-way split them
+// apart (Dec 3). a move asked for then waits, and happens as soon as it's finished
+
+const busyLectures = new Set<string>();
+const movesWhenDone = new Map<string, string | null>();
+
+// true if it's busy and the move will happen later
+function moveWhenDone(path: string, folder: string | null): boolean {
+  if (!busyLectures.has(path)) return false;
+  movesWhenDone.set(path, folder);
+  const where = folder ? folder.split("/").pop() : "Lectures";
+  statusText.textContent = `It'll move to ${where} when it's done transcribing`;
+  return true;
+}
+
+// call once a lecture's transcribing (and naming, for imports) is done. returns where it is now
+async function doneWith(path: string): Promise<string> {
+  busyLectures.delete(path);
+  if (!movesWhenDone.has(path)) return path;
+  const folder = movesWhenDone.get(path) ?? null;
+  movesWhenDone.delete(path);
+  try {
+    const newPath = await invoke<string>("move_lecture", { path, folder });
+    if (folder) closedFolders.delete(folder);
+    saveClosedFolders();
+    if (currentPath === path) await openLecture(newPath);
+    await refreshLectureList();
+    return newPath;
+  } catch (error) {
+    statusText.textContent = String(error);
+    return path;
+  }
+}
+
 async function transcribe(path: string, marks: number[], totalMs: number) {
+  busyLectures.add(path);
   statusText.textContent = "Transcribing...";
   transcribingTotalMs = totalMs;
   transcribingLabel = "Transcribing";
@@ -4040,7 +4283,11 @@ recordButton.addEventListener("click", async () => {
         if (segments.length > 0) setPage("lectures");
         if (SHOW_UNSURE) crossCheck(stopped.path);
       } else {
-        await transcribe(stopped.path, stopped.marks, recordedMs);
+        try {
+          await transcribe(stopped.path, stopped.marks, recordedMs);
+        } finally {
+          await doneWith(stopped.path);
+        }
       }
       await refreshLectureList();
     } else {
@@ -4605,10 +4852,14 @@ function whyNotImport() {
 // a drop of only PDFs is slides for the open lecture, anything else is lectures to import
 const isPdf = (file: string) => file.toLowerCase().endsWith(".pdf");
 let droppingSlides = false;
+// highlighted text dragged across the window comes through with no files. that isn't for Lecture
+let droppingFiles = false;
 
 getCurrentWebview().onDragDropEvent((event) => {
   const drop = event.payload;
   if (drop.type === "enter") {
+    droppingFiles = drop.paths.length > 0;
+    if (!droppingFiles) return;
     // a slide open big would hide the drop message
     closeFullSlide();
     droppingSlides = drop.paths.length > 0 && drop.paths.every(isPdf);
@@ -4630,6 +4881,7 @@ getCurrentWebview().onDragDropEvent((event) => {
     dropOverlay.hidden = true;
   } else if (drop.type === "drop") {
     dropOverlay.hidden = true;
+    if (!droppingFiles || drop.paths.length === 0) return;
     if (droppingSlides) {
       if (currentPath && !playback.hidden) attachDroppedSlides(drop.paths[0]);
       return;
@@ -4726,9 +4978,14 @@ async function importFiles(paths: string[]) {
     try {
       const imported = await invoke<ImportedLecture>("import_media", { source, folder });
       await refreshLectureList();
-      // the usual transcribing, with the progress bar, then it's named after the file
-      await transcribe(imported.path, [], imported.length_ms);
-      await invoke("rename_lecture", { path: imported.path, title: imported.title });
+      // the usual transcribing, with the progress bar, then it's named after the file.
+      // a move asked for meanwhile happens after both
+      try {
+        await transcribe(imported.path, [], imported.length_ms);
+        await invoke("rename_lecture", { path: imported.path, title: imported.title });
+      } finally {
+        imported.path = await doneWith(imported.path);
+      }
       last = imported;
       added++;
     } catch (error) {

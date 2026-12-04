@@ -390,6 +390,42 @@ fn attach_slides(app: tauri::AppHandle, path: String, source: String) -> Result<
     Ok(lectures::save_slides(&wav_path, &pdf)?.display().to_string())
 }
 
+// slides already on other lectures nearby, to use for this one too (one set of notes often covers
+// a few videos, like 6.1 part 1 and part 2). the same folder first, then the rest of the course,
+// newest first
+#[derive(serde::Serialize)]
+struct SlidesNearby {
+    // the lecture they're on
+    path: String,
+    title: Option<String>,
+    recorded_at: u64,
+    // the PDF itself, to copy
+    slides: String,
+}
+
+#[tauri::command]
+fn slides_nearby(app: tauri::AppHandle, path: String) -> Result<Vec<SlidesNearby>, String> {
+    let wav_path = lecture_file(&app, &path)?;
+    let folder = wav_path.parent().map(std::path::Path::to_path_buf);
+    let course = lectures::course_for(&wav_path);
+    let mut nearby: Vec<(bool, SlidesNearby)> = lectures::list_lectures(&lecture_folder(&app)?)
+        .into_iter()
+        .filter(|lecture| lecture.path != wav_path.display().to_string())
+        .filter_map(|lecture| {
+            let other = std::path::PathBuf::from(&lecture.path);
+            let same_folder = other.parent().map(std::path::Path::to_path_buf) == folder;
+            let same_course = course.is_some() && lectures::course_for(&other) == course;
+            let slides = lectures::slides_file(&other);
+            if !(same_folder || same_course) || !slides.exists() {
+                return None;
+            }
+            Some((same_folder, SlidesNearby { path: lecture.path, title: lecture.title, recorded_at: lecture.recorded_at, slides: slides.display().to_string() }))
+        })
+        .collect();
+    nearby.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.recorded_at.cmp(&a.1.recorded_at)));
+    Ok(nearby.into_iter().map(|(_, lecture)| lecture).take(4).collect())
+}
+
 // a PDF picked with Add slides: the window only has its bytes, so they come as the raw body,
 // with the lecture in a header (a JSON array of every byte would be huge)
 #[tauri::command]
@@ -478,6 +514,12 @@ fn list_places(app: tauri::AppHandle) -> Result<Vec<lectures::Place>, String> {
 }
 
 // a new course (always at the top) or folder (at the top, or inside a course or folder)
+// drags a folder into a course or a top level folder, or back out to the top (into: none)
+#[tauri::command]
+fn move_place(app: tauri::AppHandle, path: String, into: Option<String>) -> Result<String, String> {
+    lectures::move_place(&lecture_folder(&app)?, &path, into.as_deref())
+}
+
 #[tauri::command]
 fn create_place(app: tauri::AppHandle, name: String, parent: Option<String>, course: bool) -> Result<String, String> {
     let root = lecture_folder(&app)?;
@@ -863,6 +905,8 @@ fn start(context: tauri::Context<tauri::Wry>, pro_features: Option<tauri::plugin
             attach_slides,
             attach_slides_data,
             remove_slides,
+            slides_nearby,
+            move_place,
             delete_lecture,
             change_back_fix,
             fix_word,

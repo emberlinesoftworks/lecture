@@ -3612,3 +3612,59 @@ button.slide-stage:focus-visible {
   font-variant-numeric: tabular-nums;
   padding-top: 2px;
 }
+
+/* slides on other lectures nearby, offered when this one has none */
+.slides-nearby {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.slides-nearby[hidden] {
+  display: none;
+}
+
+.slides-nearby-label {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 14px;
+}
+
+/* dragging a folder: the course or folder it would go into lights up */
+.folder-header.draggable {
+  touch-action: none;
+}
+
+.folder-header.drop-target {
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent);
+}
+
+#lecture-list.drop-target {
+  border-radius: 10px;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 40%, transparent);
+}
+
+/* a dragged folder's copy floats like a dragged lecture's (.folder-header's own position won) */
+.folder-header.drag-ghost {
+  position: fixed;
+  top: 0;
+  left: 0;
+  border-radius: 10px;
+}
+
+.folder-header.drop-slot {
+  opacity: 0.4;
+}
+
+/* above notes or flashcards from a lecture too long to read whole */
+.too-long-note {
+  margin: 0 0 14px;
+  color: var(--text-muted);
+  font-size: 13.5px;
+  line-height: 1.5;
+}
