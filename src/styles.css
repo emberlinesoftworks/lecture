@@ -2864,8 +2864,21 @@ body.dragging-lecture * {
   font-size: 14px;
 }
 
-.drop-where:empty {
+.drop-where:empty,
+.drop-hint:empty {
   display: none;
+}
+
+.drop-hint {
+  margin: 14px 0 0;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+/* the list stays bright above the dimmed window while files are dragged in */
+.dropping-files .sidebar {
+  position: relative;
+  z-index: 101;
 }
 
 /* asking about a file you already imported */

@@ -885,6 +885,10 @@ function lineText(segment: Segment, lineIndex: number) {
 // so their second opinions were mostly wrong. the confidence is still saved with each transcript,
 // so a better second opinion (the on-device language model) can turn this back on
 const SHOW_UNSURE = false;
+// slides that follow the lecture (Pro): off for the beta. scored on Unit 6 (Dec 5), 20 of 21
+// page changes landed within a minute but 4 to 6 pages went up where they weren't being talked
+// about, and the wrong slide does more harm than none. the code stays for a better way to match
+const FOLLOW_SLIDES = false;
 
 function openUnsurePopup(word: HTMLElement, line: number, index: number, unsure: Unsure) {
   closeFixPopup();
@@ -2431,7 +2435,8 @@ async function slidesAdded(path: string, name: string) {
 
 // with no slides yet: the ones on other lectures nearby, one click to use them here too
 const slidesNearby = document.querySelector<HTMLElement>("#slides-nearby")!;
-type NearbySlides = { path: string; title: string | null; recorded_at: number; slides: string };
+type SharedSlides = { title: string | null; recorded_at: number };
+type NearbySlides = SharedSlides & { path: string; slides: string; also: SharedSlides[] };
 
 async function drawNearbySlides() {
   const path = currentPath;
@@ -2453,9 +2458,11 @@ async function drawNearbySlides() {
     const use = document.createElement("button");
     use.type = "button";
     use.className = "text-button slides-nearby-button";
-    const name = other.title ?? formatDate(other.recorded_at);
-    use.textContent = name;
-    use.title = `Use the slides from ${name}`;
+    // lectures that already share these slides are one choice, named together
+    const names = [other, ...other.also].map((lecture) => lecture.title ?? formatDate(lecture.recorded_at));
+    const name = names[0];
+    use.textContent = joinNames(names);
+    use.title = `Use the slides from ${joinNames(names)}`;
     use.addEventListener("click", async () => {
       try {
         await invoke("attach_slides", { path, source: other.slides });
@@ -2467,6 +2474,12 @@ async function drawNearbySlides() {
     slidesNearby.append(use);
   }
   slidesNearby.hidden = false;
+}
+
+// "A", "A and B", "A, B and C"
+function joinNames(names: string[]) {
+  if (names.length < 2) return names[0] ?? "";
+  return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
 }
 
 // a PDF dropped on the window goes to the open lecture
@@ -2497,7 +2510,7 @@ const slidesFollowButton = document.querySelector<HTMLButtonElement>("#slides-fo
 async function syncSlides() {
   const path = currentPath;
   const deck = slideDeck;
-  if (!proNames || !path || !deck) return;
+  if (!FOLLOW_SLIDES || !proNames || !path || !deck) return;
   const key = `${path}|${deck.file}|${slidesVersion}`;
   if (slideTimesKey === key) return;
   slideTimesKey = key;
@@ -4914,6 +4927,7 @@ type ImportedLecture = { path: string; title: string; length_ms: number };
 const dropOverlay = document.querySelector<HTMLElement>("#drop-overlay")!;
 const dropTitle = document.querySelector<HTMLElement>("#drop-title")!;
 const dropWhere = document.querySelector<HTMLElement>("#drop-where")!;
+const dropHint = document.querySelector<HTMLElement>("#drop-hint")!;
 let importing = false;
 
 // why a drop can't happen right now, if it can't
@@ -4947,6 +4961,19 @@ function showDropPlace(position: { x: number; y: number }) {
   const place = dropInto ?? recordInto.value;
   showFolderTarget(dropInto ?? null);
   dropWhere.textContent = `Saves to ${place ? place.split("/").pop() : "Lectures"}`;
+  // nothing says the list takes drops, so say it until they're over it
+  const listShowing = places.length > 0 && !layout.classList.contains("collapsed");
+  dropHint.textContent = listShowing && dropInto === undefined ? "Or drop it on a course or folder on the left" : "";
+}
+
+// while files are dragged in to add, the list stays bright above the dimmed window, so its
+// courses and folders look like places to drop
+function showDropping(on: boolean) {
+  document.body.classList.toggle("dropping-files", on);
+  if (!on) {
+    dropHint.textContent = "";
+    showFolderTarget(null);
+  }
 }
 
 getCurrentWebview().onDragDropEvent((event) => {
@@ -4972,15 +4999,19 @@ getCurrentWebview().onDragDropEvent((event) => {
     const blocked = whyNotImport();
     dropTitle.textContent = blocked ?? "Drop to add as a lecture";
     dropWhere.textContent = "";
+    dropHint.textContent = "";
     dropOverlay.classList.toggle("blocked", blocked !== null);
     dropOverlay.hidden = false;
-    if (!blocked) showDropPlace(drop.position);
+    if (!blocked) {
+      showDropping(true);
+      showDropPlace(drop.position);
+    }
   } else if (drop.type === "leave") {
     dropOverlay.hidden = true;
-    showFolderTarget(null);
+    showDropping(false);
   } else if (drop.type === "drop") {
     dropOverlay.hidden = true;
-    showFolderTarget(null);
+    showDropping(false);
     if (!droppingFiles || drop.paths.length === 0) return;
     if (droppingSlides) {
       if (currentPath && !playback.hidden) attachDroppedSlides(drop.paths[0]);

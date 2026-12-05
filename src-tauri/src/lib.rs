@@ -418,6 +418,14 @@ struct SlidesNearby {
     recorded_at: u64,
     // the PDF itself, to copy
     slides: String,
+    // other lectures with the very same PDF, shown as one choice with this one
+    also: Vec<SharedSlides>,
+}
+
+#[derive(serde::Serialize)]
+struct SharedSlides {
+    title: Option<String>,
+    recorded_at: u64,
 }
 
 #[tauri::command]
@@ -436,11 +444,20 @@ fn slides_nearby(app: tauri::AppHandle, path: String) -> Result<Vec<SlidesNearby
             if !(same_folder || same_course) || !slides.exists() {
                 return None;
             }
-            Some((same_folder, SlidesNearby { path: lecture.path, title: lecture.title, recorded_at: lecture.recorded_at, slides: slides.display().to_string() }))
+            Some((same_folder, SlidesNearby { path: lecture.path, title: lecture.title, recorded_at: lecture.recorded_at, slides: slides.display().to_string(), also: Vec::new() }))
         })
         .collect();
     nearby.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.recorded_at.cmp(&a.1.recorded_at)));
-    Ok(nearby.into_iter().map(|(_, lecture)| lecture).take(4).collect())
+    // a section's videos usually all got the same notes, so the same PDF is one choice, not three
+    let mut choices: Vec<(Vec<u8>, SlidesNearby)> = Vec::new();
+    for (_, lecture) in nearby {
+        let Ok(pdf) = std::fs::read(&lecture.slides) else { continue };
+        match choices.iter_mut().find(|(seen, _)| *seen == pdf) {
+            Some((_, first)) => first.also.push(SharedSlides { title: lecture.title, recorded_at: lecture.recorded_at }),
+            None => choices.push((pdf, lecture)),
+        }
+    }
+    Ok(choices.into_iter().map(|(_, lecture)| lecture).take(4).collect())
 }
 
 // a PDF picked with Add slides: the window only has its bytes, so they come as the raw body,
