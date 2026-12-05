@@ -3668,3 +3668,9 @@ button.slide-stage:focus-visible {
   font-size: 13.5px;
   line-height: 1.5;
 }
+
+/* while a name is being typed, the row's buttons would cover the end of the box */
+.lecture-row:has(.inline-input) .row-actions,
+.folder-header:has(.inline-input) .row-actions {
+  display: none;
+}
