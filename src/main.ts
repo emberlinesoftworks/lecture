@@ -1437,6 +1437,9 @@ function highlightOpenLecture() {
 }
 
 async function refreshLectureList() {
+  // an import or a finished transcript would redraw the list and throw away a name being
+  // typed. editInPlace refreshes when the name is done anyway
+  if (namingInSidebar()) return;
   const [lectures, allPlaces] = await Promise.all([
     invoke<LectureSummary[]>("list_lectures"),
     invoke<Place[]>("list_places"),
@@ -3343,6 +3346,12 @@ function buildEditableLecture(lecture: LectureSummary) {
 
   const rename = iconButton(icons.pencil, `Rename ${name}`);
   rename.addEventListener("click", () => {
+    // its name is saved with the transcript, which isn't there yet (and an import names it
+    // after the file when it's done)
+    if (busyLectures.has(lecture.path)) {
+      statusText.textContent = "It's still transcribing. Name it when it's done";
+      return;
+    }
     editInPlace(title, lecture.title ?? "", "Name this lecture", async (newTitle) => {
       await invoke("rename_lecture", { path: lecture.path, title: newTitle });
       if (currentPath === lecture.path) showLectureName(newTitle);
@@ -3504,10 +3513,17 @@ function buildPlace(place: Place, lectures: LectureSummary[]) {
 
     const rename = iconButton(icons.pencil, `Rename ${place.name}`);
     rename.addEventListener("click", () => {
-      editInPlace(name, place.name, place.course ? "Course name" : "Folder name", async (newName) => {
+      const busy = whyPlaceIsBusy(place.path);
+      if (busy) {
+        statusText.textContent = busy;
+        return;
+      }
+      // the box takes the place of the whole open/close button: inside it, clicking the box
+      // to move the cursor closed the folder (Dec 5)
+      editInPlace(toggle, place.name, place.course ? "Course name" : "Folder name", async (newName) => {
+        if (!newName) return;
         const renamed = await invoke<string>("rename_place", { path: place.path, newName });
-        if (closedFolders.delete(place.path)) closedFolders.add(renamed);
-        saveClosedFolders();
+        renamePlaceInMemory(place.path, renamed);
         // the open lecture's path has the name in it
         if (currentPath.includes(`/${place.path}/`)) await openLecture(currentPath.replace(`/${place.path}/`, `/${renamed}/`));
       });
@@ -3515,6 +3531,11 @@ function buildPlace(place: Place, lectures: LectureSummary[]) {
 
     const remove = iconButton(icons.trash, `Remove ${place.name}`);
     askFirst(remove, total > 0 ? "Remove? Lectures stay" : "Remove?", async () => {
+      const busy = whyPlaceIsBusy(place.path);
+      if (busy) {
+        statusText.textContent = busy;
+        return;
+      }
       await invoke("delete_place", { path: place.path });
       closedFolders.delete(place.path);
       saveClosedFolders();
@@ -3530,6 +3551,29 @@ function buildPlace(place: Place, lectures: LectureSummary[]) {
 
   item.append(header, list);
   return item;
+}
+
+// a folder holding a lecture that's still transcribing (or being recorded into) can't be
+// renamed, moved or removed yet: the transcript is saved next to the sound when it's done,
+// and the sound would have moved out from under it
+function whyPlaceIsBusy(place: string) {
+  const inside = (path: string) => path.includes(`/${place}/`);
+  if (recordButton.classList.contains("recording") && (recordInto.value === place || recordInto.value.startsWith(`${place}/`))) {
+    return "It's recording into this one. Stop recording first";
+  }
+  if ([...busyLectures].some(inside)) return "A lecture in here is still transcribing. Try again when it's done";
+  return null;
+}
+
+// a renamed or moved folder keeps being open or closed, and so do the folders inside it
+function renamePlaceInMemory(old: string, renamed: string) {
+  for (const closed of [...closedFolders]) {
+    if (closed === old || closed.startsWith(`${old}/`)) {
+      closedFolders.delete(closed);
+      closedFolders.add(renamed + closed.slice(old.length));
+    }
+  }
+  saveClosedFolders();
 }
 
 // a text box at the top of a list for naming something new
@@ -3874,10 +3918,16 @@ async function endFolderDrag(drop: boolean) {
   if (!drop || current.into === null) return;
 
   const into = current.into || null;
+  const busy = whyPlaceIsBusy(current.place.path);
+  if (busy) {
+    statusText.textContent = busy;
+    await refreshLectureList();
+    return;
+  }
   try {
     const moved = await invoke<string>("move_place", { path: current.place.path, into });
     // it keeps being open or closed, and its course opens to show where it went
-    if (closedFolders.delete(current.place.path)) closedFolders.add(moved);
+    renamePlaceInMemory(current.place.path, moved);
     if (into) closedFolders.delete(into);
     saveClosedFolders();
     statusText.textContent = `Moved ${current.place.name} ${into ? `into ${into}` : "to the top"}`;
@@ -3929,9 +3979,25 @@ async function moveLecture(path: string, folder: string | null) {
 }
 
 // swaps some text for a text box. enter or clicking away saves, escape cancels
+// names aren't sentences: no spell check, autocorrect or suggestions. macOS's spell checker
+// was timing out on every key (NSSpellServer in the terminal) and that made typing stutter
+function plainTyping(input: HTMLInputElement) {
+  input.spellcheck = false;
+  input.autocomplete = "off";
+  input.setAttribute("autocorrect", "off");
+  input.setAttribute("autocapitalize", "off");
+  input.setAttribute("writingsuggestions", "false");
+}
+
+// an inline name box is open in the sidebar (renaming, or naming a new folder)
+function namingInSidebar() {
+  return lectureList.querySelector(".inline-input") !== null;
+}
+
 function editInPlace(shown: HTMLElement, value: string, placeholder: string, save: (value: string) => Promise<void>) {
   const input = document.createElement("input");
   input.className = "inline-input";
+  plainTyping(input);
   input.value = value;
   input.placeholder = placeholder;
   input.setAttribute("aria-label", placeholder);
@@ -3948,6 +4014,8 @@ function editInPlace(shown: HTMLElement, value: string, placeholder: string, sav
     } catch (error) {
       statusText.textContent = String(error);
     }
+    // taken out first, so the refresh doesn't wait for it
+    input.remove();
     await refreshLectureList();
   }
 
@@ -4297,6 +4365,7 @@ recordButton.addEventListener("click", async () => {
       // start recording and the timer
       player.pause();
       await invoke("start_recording", { folder: recordInto.value || null });
+      saveToPickedByHand = false;
       startTime = Date.now();
       markCount = 0;
       timer.textContent = "00:00";
@@ -4329,8 +4398,13 @@ let openCourseSettings: Course = { subject: null, words: [] };
 // which course a new recording goes into, remembered between launches
 // "Save to" follows whatever you're looking at: open a lecture in Math 172 (or its course page)
 // and new recordings go there too. you can still pick something else before recording
+// once you pick Save to yourself, it stays on your pick until it's used for a recording or an
+// import. before (Dec 5) opening a lecture in 6.1 quietly switched a 6.2 you'd just picked back
+let saveToPickedByHand = false;
+recordInto.addEventListener("change", () => (saveToPickedByHand = true));
+
 function setSaveTo(place: string | null) {
-  if (recordButton.classList.contains("recording")) return;
+  if (recordButton.classList.contains("recording") || saveToPickedByHand) return;
   recordInto.value = place && places.some((known) => known.path === place) ? place : "";
 }
 
@@ -4700,6 +4774,7 @@ function editExam(item: HTMLLIElement, exam: CourseExam) {
   form.className = "exam-edit";
   const name = document.createElement("input");
   name.type = "text";
+  plainTyping(name);
   name.value = exam.name;
   name.setAttribute("aria-label", "Exam");
   const date = document.createElement("input");
@@ -4855,8 +4930,31 @@ let droppingSlides = false;
 // highlighted text dragged across the window comes through with no files. that isn't for Lecture
 let droppingFiles = false;
 
+// files dropped on a course or folder in the list go into it. undefined: not over the list,
+// so they go where Save to says. "" is the main list (Lectures)
+let dropInto: string | undefined;
+
+function placeUnderDrop(position: { x: number; y: number }): string | undefined {
+  // the position comes in the screen's real pixels
+  const scale = window.devicePixelRatio || 1;
+  const under = document.elementFromPoint(position.x / scale, position.y / scale) as HTMLElement | null;
+  if (!under?.closest("#lecture-list")) return undefined;
+  return under.closest<HTMLElement>(".folder")?.dataset.folder ?? "";
+}
+
+function showDropPlace(position: { x: number; y: number }) {
+  dropInto = placeUnderDrop(position);
+  const place = dropInto ?? recordInto.value;
+  showFolderTarget(dropInto ?? null);
+  dropWhere.textContent = `Saves to ${place ? place.split("/").pop() : "Lectures"}`;
+}
+
 getCurrentWebview().onDragDropEvent((event) => {
   const drop = event.payload;
+  if (drop.type === "over") {
+    if (droppingFiles && !droppingSlides && !dropOverlay.classList.contains("blocked")) showDropPlace(drop.position);
+    return;
+  }
   if (drop.type === "enter") {
     droppingFiles = drop.paths.length > 0;
     if (!droppingFiles) return;
@@ -4873,20 +4971,23 @@ getCurrentWebview().onDragDropEvent((event) => {
     }
     const blocked = whyNotImport();
     dropTitle.textContent = blocked ?? "Drop to add as a lecture";
-    const place = recordInto.value;
-    dropWhere.textContent = blocked ? "" : `Saves to ${place ? place.split("/").pop() : "Lectures"}`;
+    dropWhere.textContent = "";
     dropOverlay.classList.toggle("blocked", blocked !== null);
     dropOverlay.hidden = false;
+    if (!blocked) showDropPlace(drop.position);
   } else if (drop.type === "leave") {
     dropOverlay.hidden = true;
+    showFolderTarget(null);
   } else if (drop.type === "drop") {
     dropOverlay.hidden = true;
+    showFolderTarget(null);
     if (!droppingFiles || drop.paths.length === 0) return;
     if (droppingSlides) {
       if (currentPath && !playback.hidden) attachDroppedSlides(drop.paths[0]);
       return;
     }
-    importFiles(drop.paths);
+    const into = placeUnderDrop(drop.position) ?? recordInto.value;
+    importFiles(drop.paths, into || null);
   }
 });
 
@@ -4930,7 +5031,7 @@ function askAboutDuplicate(have: LectureSummary, moreToGo: boolean) {
   });
 }
 
-async function importFiles(paths: string[]) {
+async function importFiles(paths: string[], folder: string | null) {
   const blocked = whyNotImport();
   if (blocked) {
     statusText.textContent = blocked;
@@ -4940,7 +5041,8 @@ async function importFiles(paths: string[]) {
   importing = true;
   recordButton.disabled = true;
   retranscribeButton.disabled = true;
-  const folder = recordInto.value || null;
+  // your pick was used, so Save to goes back to following what you open
+  saveToPickedByHand = false;
   const failed: string[] = [];
   let last: ImportedLecture | null = null;
   let added = 0;

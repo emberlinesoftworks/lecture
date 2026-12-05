@@ -65,9 +65,14 @@ pub fn hurry_up() {
 
 // waits, but stops early if the recording ends so you're never left waiting on a break
 pub fn rest(length: Duration, finished: &AtomicBool) {
+    rest_unless(length, &|| finished.load(Ordering::SeqCst));
+}
+
+// waits, checking every quarter second whether it can stop early
+pub fn rest_unless(length: Duration, skip: &dyn Fn() -> bool) {
     let step = Duration::from_millis(250);
     let mut waited = Duration::ZERO;
-    while waited < length && !finished.load(Ordering::SeqCst) {
+    while waited < length && !skip() {
         thread::sleep(step);
         waited += step;
     }
@@ -102,15 +107,16 @@ impl Pacer {
         *self.last.lock().unwrap() = std::time::Instant::now();
     }
 
-    // the same, but a break ends early once stop is set (Cancel shouldn't wait out a break)
-    pub fn pause_unless_stopped(&self, stop: &AtomicBool, on_resting: &dyn Fn(bool)) {
+    // the same, but a break ends early once skip says so (Cancel shouldn't wait out a break,
+    // and neither should turning on full speed)
+    pub fn pause_unless(&self, skip: &dyn Fn() -> bool, on_resting: &dyn Fn(bool)) {
         let worked = self.last.lock().unwrap().elapsed();
         let pause = pause_for(&current_heat(), worked);
-        if !pause.is_zero() && !stop.load(Ordering::SeqCst) {
+        if !pause.is_zero() && !skip() {
             on_resting(true);
-            rest(pause, stop);
-            while current_heat() == Heat::Hot && !stop.load(Ordering::SeqCst) {
-                rest(Duration::from_secs(10), stop);
+            rest_unless(pause, skip);
+            while current_heat() == Heat::Hot && !skip() {
+                rest_unless(Duration::from_secs(10), skip);
             }
             on_resting(false);
         }
@@ -155,6 +161,20 @@ mod tests {
         let started = Instant::now();
         rest(Duration::from_secs(20), &finished);
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_break_ends_once_it_can_skip() {
+        let skip = AtomicBool::new(false);
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                skip.store(true, Ordering::SeqCst);
+            });
+            rest_unless(Duration::from_secs(20), &|| skip.load(Ordering::SeqCst));
+        });
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

@@ -276,30 +276,47 @@ fn cancel_transcribing() {
     STOP_FILE.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
+// full speed is a setting on the Speech model screen: no breaks, and the Mac gets warm.
+// kept here too so switching it while a file is transcribing counts right away (Dec 5)
+static FULL_SPEED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 // a whole recording at once (an import, Transcribe again), at a pace that keeps the mac cool
 fn transcribe_file(app: &tauri::AppHandle, model_path: &std::path::Path, wav_path: &std::path::Path) -> Result<Vec<transcriber::Segment>, String> {
+    use std::sync::atomic::Ordering::SeqCst;
     // a Cancel from an earlier one doesn't count for this one
-    STOP_FILE.store(false, std::sync::atomic::Ordering::SeqCst);
+    STOP_FILE.store(false, SeqCst);
+    FULL_SPEED.store(models_folder(app).is_ok_and(|folder| models::full_speed(&folder)), SeqCst);
     let report = progress_reporter(app);
     let resting_app = app.clone();
-    // full speed is a setting on the Speech model screen: no breaks, and the Mac gets warm
-    let full_speed = models_folder(app).is_ok_and(|folder| models::full_speed(&folder));
-    let lines = if full_speed {
-        transcriber::transcribe(model_path, wav_path, report, &STOP_FILE)
-    } else {
-        let pacer = cooling::Pacer::new();
-        let paced: transcriber::ProgressReport = std::sync::Arc::new(move |done_ms| {
-            report(done_ms);
-            pacer.pause_unless_stopped(&STOP_FILE, &|resting| {
-                let _ = resting_app.emit("file-resting", resting);
-            });
-        });
-        // low priority like during class, then back to normal since this thread gets reused
-        cooling::run_in_background();
-        let lines = transcriber::transcribe(model_path, wav_path, paced, &STOP_FILE);
+    let pacer = cooling::Pacer::new();
+    // low priority like during class unless it's at full speed. the priority is this thread's,
+    // and it's set again at each progress report if full speed was switched
+    let fast = std::sync::atomic::AtomicBool::new(FULL_SPEED.load(SeqCst));
+    if fast.load(SeqCst) {
         cooling::hurry_up();
-        lines
-    };
+    } else {
+        cooling::run_in_background();
+    }
+    let paced: transcriber::ProgressReport = std::sync::Arc::new(move |done_ms| {
+        report(done_ms);
+        let full_speed = FULL_SPEED.load(SeqCst);
+        if fast.swap(full_speed, SeqCst) != full_speed {
+            if full_speed {
+                cooling::hurry_up();
+            } else {
+                cooling::run_in_background();
+            }
+        }
+        if full_speed {
+            return;
+        }
+        pacer.pause_unless(&|| STOP_FILE.load(SeqCst) || FULL_SPEED.load(SeqCst), &|resting| {
+            let _ = resting_app.emit("file-resting", resting);
+        });
+    });
+    let lines = transcriber::transcribe(model_path, wav_path, paced, &STOP_FILE);
+    // back to normal, since this thread gets reused
+    cooling::hurry_up();
     if STOP_FILE.swap(false, std::sync::atomic::Ordering::SeqCst) {
         return Err(CANCELLED.into());
     }
@@ -802,7 +819,9 @@ fn export_lecture(app: tauri::AppHandle, path: String, title: String, math: bool
 // the full speed switch on the Speech model screen
 #[tauri::command]
 fn set_full_speed(app: tauri::AppHandle, on: bool) -> Result<(), String> {
-    models::save_full_speed(&models_folder(&app)?, on)
+    models::save_full_speed(&models_folder(&app)?, on)?;
+    FULL_SPEED.store(on, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
 }
 
 #[tauri::command]
