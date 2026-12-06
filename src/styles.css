@@ -300,6 +300,24 @@ button {
   box-shadow: inset 0 0 0 1px var(--line-strong);
 }
 
+/* an open lecture with a suggested name under it: the highlight takes in both, or the
+   suggestion hangs outside the box (Dec 6) */
+li:has(> .lecture-item.open):has(> .name-suggestion) {
+  border-radius: 9px;
+  background: var(--bg-elevated-2);
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+}
+
+li:has(> .name-suggestion) > .lecture-item.open {
+  background: none;
+  box-shadow: none;
+}
+
+li:has(> .lecture-item.open) > .name-suggestion {
+  margin: -6px 0 0;
+  padding-bottom: 8px;
+}
+
 .lecture-item:focus-visible,
 .search-hit:focus-visible {
   outline-offset: -2px;

@@ -98,7 +98,7 @@ pub fn save_course(folder: &Path, course: &Course) -> Result<(), String> {
     }
 
     let json = serde_json::to_string_pretty(&cleaned).map_err(|e| e.to_string())?;
-    fs::write(course_path(folder), json).map_err(|e| e.to_string())
+    crate::lectures::write_safely(&course_path(folder), json)
 }
 
 // adds one fix from the transcript: what it heard and what it should say.

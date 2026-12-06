@@ -87,7 +87,7 @@ pub fn save_slides(wav_path: &Path, pdf: &[u8]) -> Result<PathBuf, String> {
     if slides.exists() {
         move_to_trash(&slides)?;
     }
-    fs::write(&slides, pdf).map_err(|e| e.to_string())?;
+    write_safely(&slides, pdf)?;
     Ok(slides)
 }
 
@@ -97,6 +97,103 @@ pub fn remove_slides(wav_path: &Path) -> Result<(), String> {
         move_to_trash(&slides)?;
     }
     Ok(())
+}
+
+// writes a whole file or nothing: into a .part file first, then swapped in. a plain write cut
+// off by a crash or a forced quit leaves half a file, and half a transcript is no transcript
+// (half a course file even reads as an empty one, and the next save makes that stick)
+pub fn write_safely(path: &Path, contents: impl AsRef<[u8]>) -> Result<(), String> {
+    let mut part = path.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    fs::write(&part, contents).map_err(|e| e.to_string())?;
+    fs::rename(&part, path).map_err(|e| {
+        fs::remove_file(&part).ok();
+        e.to_string()
+    })
+}
+
+// the times every lecture is named after, in every folder, so a new one never takes one.
+// (Pro's notes and flashcards go by that name, so two lectures can't share it anywhere)
+pub fn taken_times(root: &Path) -> std::collections::HashSet<u64> {
+    lecture_files(root).iter().map(|wav| recorded_at(wav)).collect()
+}
+
+// recordings that never got a transcript: the app quit or crashed during class (or while
+// transcribing an import). their sound is all there, but a recording cut off mid-class has a
+// header that still says it's empty, so that's fixed first. returns the ones worth transcribing
+// with how long they are. half-imported files and ones too short to hold anything are cleared away
+pub fn leftover_recordings(root: &Path, recording_now: Option<&Path>) -> Vec<(PathBuf, i64)> {
+    let mut leftovers = Vec::new();
+    let mut folders = vec![root.to_path_buf()];
+    folders.extend(list_places(root).into_iter().map(|place| root.join(place.path)));
+    for folder in folders {
+        let Ok(entries) = fs::read_dir(&folder) else { continue };
+        for path in entries.filter_map(|entry| entry.ok().map(|entry| entry.path())) {
+            // an import that never finished reading its file
+            if path.extension().is_some_and(|ext| ext == "importing") {
+                fs::remove_file(&path).ok();
+            }
+        }
+        for wav in recordings_in(&folder) {
+            if wav.with_extension("json").exists() || Some(wav.as_path()) == recording_now {
+                continue;
+            }
+            if repair_wav_header(&wav).is_err() {
+                continue;
+            }
+            match audio_length_ms(&wav) {
+                // a second or less: Record pressed by mistake, or a crash right away
+                Some(length_ms) if length_ms > 1000 => leftovers.push((wav, length_ms)),
+                _ => {
+                    move_to_trash(&wav).ok();
+                }
+            }
+        }
+    }
+    leftovers
+}
+
+// a WAV's header says how long the sound is, and it's only filled in when recording stops.
+// this sets it from the file's real size. a header that's already right is left alone
+pub fn repair_wav_header(wav_path: &Path) -> Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut file = fs::OpenOptions::new().read(true).write(true).open(wav_path).map_err(|e| e.to_string())?;
+    let mut length = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut start = [0u8; 12];
+    file.read_exact(&mut start).map_err(|e| e.to_string())?;
+    if &start[0..4] != b"RIFF" || &start[8..12] != b"WAVE" {
+        return Err("not a WAV file".into());
+    }
+    // walk the chunks to the sound ("data")
+    let mut at = 12u64;
+    loop {
+        let mut chunk = [0u8; 8];
+        file.seek(SeekFrom::Start(at)).map_err(|e| e.to_string())?;
+        file.read_exact(&mut chunk).map_err(|_| "no sound in this file".to_string())?;
+        let size = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as u64;
+        if &chunk[0..4] == b"data" {
+            let sound_start = at + 8;
+            // whole 16-bit samples only
+            if (length - sound_start) % 2 == 1 {
+                length -= 1;
+                file.set_len(length).map_err(|e| e.to_string())?;
+            }
+            let sound = (length - sound_start) as u32;
+            if size == sound as u64 {
+                return Ok(());
+            }
+            file.seek(SeekFrom::Start(4)).map_err(|e| e.to_string())?;
+            file.write_all(&((length - 8) as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+            file.seek(SeekFrom::Start(at + 4)).map_err(|e| e.to_string())?;
+            file.write_all(&sound.to_le_bytes()).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        at += 8 + size + size % 2;
+        if at >= length {
+            return Err("no sound in this file".into());
+        }
+    }
 }
 
 pub fn delete_lecture(wav_path: &Path) -> Result<(), String> {
@@ -160,7 +257,7 @@ pub fn fix_lecture(
         fs::copy(&json_path, &original).map_err(|e| e.to_string())?;
     }
     let json = serde_json::to_string_pretty(&transcript).map_err(|e| e.to_string())?;
-    fs::write(&json_path, json).map_err(|e| e.to_string())?;
+    write_safely(&json_path, json)?;
     Ok((transcript, true))
 }
 
@@ -173,7 +270,7 @@ pub fn rename_lecture(wav_path: &Path, title: &str) -> Result<(), String> {
     // clearing the name goes back to showing the date
     transcript.title = (!title.is_empty()).then(|| title.chars().take(120).collect());
     let json = serde_json::to_string_pretty(&transcript).map_err(|e| e.to_string())?;
-    fs::write(wav_path.with_extension("json"), json).map_err(|e| e.to_string())
+    write_safely(&wav_path.with_extension("json"), json)
 }
 
 // moves a lecture and everything saved with it into another folder, returns where the recording ended up
@@ -315,7 +412,7 @@ fn load_order(root: &Path) -> HashMap<String, Vec<String>> {
 
 fn write_order(root: &Path, order: &HashMap<String, Vec<String>>) -> Result<(), String> {
     let json = serde_json::to_string_pretty(order).map_err(|e| e.to_string())?;
-    fs::write(order_path(root), json).map_err(|e| e.to_string())
+    write_safely(&order_path(root), json)
 }
 
 // folder: none is the main list. files: recording file names, top to bottom
@@ -536,7 +633,7 @@ pub fn set_hidden(wav_path: &Path, first: usize, last: usize, hidden: bool) -> R
         line.hidden = hidden;
     }
     let json = serde_json::to_string_pretty(&transcript).map_err(|e| e.to_string())?;
-    fs::write(wav_path.with_extension("json"), json).map_err(|e| e.to_string())?;
+    write_safely(&wav_path.with_extension("json"), json)?;
     Ok(transcript)
 }
 
@@ -608,11 +705,13 @@ fn place_of(root: &Path, wav_path: &Path) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
+// only Lecture's own recordings (lecture-<time>.wav). any other WAV that ends up in the folder
+// is yours, not a lecture: a test file got taken for a class that crashed and transcribed (Dec 6)
 pub fn recordings_in(folder: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(folder) else { return Vec::new() };
     entries
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| path.extension().is_some_and(|ext| ext == "wav"))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "wav") && recorded_at(path) > 0)
         .collect()
 }
 
@@ -890,6 +989,79 @@ mod tests {
         };
         fs::write(wav.with_extension("json"), serde_json::to_string(&transcript).unwrap()).unwrap();
         folder
+    }
+
+    // a recording cut off mid-class: all its sound, but the header never filled in
+    fn cut_off_recording(wav: &Path, seconds: u32) {
+        let spec = hound::WavSpec { channels: 1, sample_rate: 16_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut writer = hound::WavWriter::create(wav, spec).unwrap();
+        for i in 0..16_000 * seconds {
+            writer.write_sample(((i % 200) as i16 - 100) * 50).unwrap();
+        }
+        writer.finalize().unwrap();
+        // what a quit before finalize leaves: both lengths still zero
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = fs::OpenOptions::new().write(true).open(wav).unwrap();
+        file.seek(SeekFrom::Start(4)).unwrap();
+        file.write_all(&0u32.to_le_bytes()).unwrap();
+        file.seek(SeekFrom::Start(40)).unwrap();
+        file.write_all(&0u32.to_le_bytes()).unwrap();
+    }
+
+    #[test]
+    fn a_recording_cut_off_mid_class_comes_back_whole() {
+        let folder = std::env::temp_dir().join(format!("lecture-test-leftover-{}", std::process::id()));
+        fs::create_dir_all(folder.join("Math 172")).unwrap();
+        let cut_off = folder.join("Math 172").join("lecture-1700000000.wav");
+        cut_off_recording(&cut_off, 3);
+        assert_eq!(audio_length_ms(&cut_off), Some(0));
+        // one being recorded right now is left alone, and so is one with a transcript
+        let now = folder.join("lecture-1700000100.wav");
+        cut_off_recording(&now, 2);
+        let done = folder.join("lecture-1700000200.wav");
+        cut_off_recording(&done, 2);
+        fs::write(done.with_extension("json"), "{}").unwrap();
+        // half an import, and a recording too short to hold anything
+        fs::write(folder.join("lecture-1700000300.importing"), "x").unwrap();
+        // a WAV that isn't one of Lecture's
+        cut_off_recording(&folder.join("test-marks.wav"), 2);
+
+        let leftovers = leftover_recordings(&folder, Some(&now));
+        assert_eq!(leftovers.len(), 1);
+        assert_eq!(leftovers[0].0, cut_off);
+        assert_eq!(leftovers[0].1, 3000);
+        assert_eq!(audio_length_ms(&cut_off), Some(3000));
+        assert_eq!(audio_length_ms(&now), Some(0));
+        assert!(!folder.join("lecture-1700000300.importing").exists());
+        assert!(!folder.join("test-marks.json").exists());
+        assert_eq!(audio_length_ms(&folder.join("test-marks.wav")), Some(0));
+        // fixing it again changes nothing
+        repair_wav_header(&cut_off).unwrap();
+        assert_eq!(audio_length_ms(&cut_off), Some(3000));
+        fs::remove_dir_all(&folder).ok();
+    }
+
+    #[test]
+    fn a_safe_write_leaves_the_whole_new_file_and_no_part() {
+        let folder = std::env::temp_dir().join(format!("lecture-test-write-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(".course.json");
+        fs::write(&file, "old").unwrap();
+        write_safely(&file, "new").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "new");
+        assert!(!folder.join(".course.json.part").exists());
+        fs::remove_dir_all(&folder).ok();
+    }
+
+    #[test]
+    fn taken_times_cover_every_folder() {
+        let folder = folder_with_lecture("taken");
+        fs::create_dir_all(folder.join("Math 172")).unwrap();
+        fs::write(folder.join("Math 172").join("lecture-1700000500.wav"), b"").unwrap();
+        let taken = taken_times(&folder);
+        assert!(taken.contains(&1_700_000_000));
+        assert!(taken.contains(&1_700_000_500));
+        fs::remove_dir_all(&folder).ok();
     }
 
     #[test]

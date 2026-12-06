@@ -79,7 +79,7 @@ fn change_settings(models_folder: &Path, change: impl FnOnce(&mut Settings)) -> 
     let mut settings = load_settings(models_folder);
     change(&mut settings);
     let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
-    fs::write(settings_path(models_folder), json).map_err(|e| e.to_string())
+    crate::lectures::write_safely(&settings_path(models_folder), json)
 }
 
 pub fn save_choice(models_folder: &Path, choice: Choice) -> Result<(), String> {

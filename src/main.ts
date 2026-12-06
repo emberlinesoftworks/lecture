@@ -4543,6 +4543,12 @@ retranscribeButton.addEventListener("click", async () => {
     invoke("cancel_transcribing").catch(() => {});
     return;
   }
+  // one transcription at a time (another lecture, an import, or one from last time), or two
+  // speech models would run at once
+  if (transcribingLabel) {
+    statusText.textContent = "Wait for the transcription to finish";
+    return;
+  }
   const path = currentPath;
   retranscribing = path;
   busyLectures.add(path);
@@ -4672,6 +4678,14 @@ recordButton.addEventListener("click", async () => {
       }
       await refreshLectureList();
     } else {
+      // class comes first: a recovery still transcribing stops (it's picked up next time)
+      if (recovering) {
+        stopRecovering = true;
+        statusText.textContent = "Stopping the transcribing first...";
+        await invoke("cancel_transcribing").catch(() => {});
+        await recovering;
+      }
+
       // the tick sound needs this, and it has to be made after a click
       audioContext ??= new AudioContext();
 
@@ -4692,6 +4706,12 @@ recordButton.addEventListener("click", async () => {
     }
   } catch (error) {
     statusText.textContent = String(error);
+    // a Stop that failed still stopped: rust let go of the recording, and its sound is saved
+    // for next time. left as it was, the button said Stop forever and every press said "Not recording"
+    if (isRecording) {
+      setRecording(false);
+      progressText.textContent = "";
+    }
   } finally {
     recordButton.disabled = false;
   }
@@ -5021,8 +5041,46 @@ modelButton.addEventListener("click", () => {
 refreshModelStatus()
   .then((status) => {
     if (status.current === null) showSetup(true);
+    else recovering = recoverLeftovers().finally(() => (recovering = null));
   })
   .catch((error) => (statusText.textContent = String(error)));
+
+// --- a class the app quit or crashed during: its sound is all there, it just never got a
+// transcript (rust fixes up the file first). transcribed when Lecture opens, so nothing is lost ---
+
+type Leftover = { path: string; length_ms: number };
+let recovering: Promise<void> | null = null;
+let stopRecovering = false;
+
+async function recoverLeftovers() {
+  let leftovers: Leftover[];
+  try {
+    leftovers = await invoke<Leftover[]>("leftover_recordings");
+  } catch {
+    return;
+  }
+  let recovered = 0;
+  for (const leftover of leftovers) {
+    // Record was pressed (it cancels this), or an import started. the rest wait for next time
+    if (stopRecovering || importing || recordButton.classList.contains("recording")) break;
+    try {
+      await transcribe(leftover.path, [], leftover.length_ms);
+      recovered++;
+    } catch {
+      // cancelled or failed: still there, so it's tried again next time
+    } finally {
+      await doneWith(leftover.path);
+    }
+  }
+  stopRecovering = false;
+  if (recovered > 0) {
+    await refreshLectureList();
+    statusText.textContent =
+      recovered === 1
+        ? "Lecture closed during a recording last time. It's saved and transcribed now"
+        : `Lecture closed during recordings last time. ${recovered} are saved and transcribed now`;
+  }
+}
 
 refreshLectureList().catch((error) => (statusText.textContent = String(error)));
 
@@ -5512,11 +5570,16 @@ async function importFiles(paths: string[], folder: string | null) {
       await refreshLectureList();
       // the usual transcribing, with the progress bar, then it's named after the file.
       // a move asked for meanwhile happens after both
+      let transcribed = false;
       try {
         await transcribe(imported.path, [], imported.length_ms);
+        transcribed = true;
         await invoke("rename_lecture", { path: imported.path, title: imported.title });
       } finally {
         imported.path = await doneWith(imported.path);
+        // cancelled or failed: without a transcript it would never show up, just take up room
+        // (and come back to life as a leftover the next time Lecture opens). your file is untouched
+        if (!transcribed) await invoke("delete_lecture", { path: imported.path }).catch(() => {});
       }
       last = imported;
       added++;

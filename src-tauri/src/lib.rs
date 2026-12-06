@@ -34,6 +34,8 @@ struct AppState {
 struct ActiveRecording {
     recording: Recording,
     live: Option<LiveTranscriber>,
+    // the file being recorded into, so it isn't mistaken for a leftover
+    path: PathBuf,
 }
 
 #[derive(Serialize)]
@@ -77,7 +79,7 @@ fn words_for(wav_path: &std::path::Path) -> courses::Course {
 
 fn save_transcript(wav_path: &std::path::Path, transcript: &Transcript) -> Result<(), String> {
     let json = serde_json::to_string_pretty(transcript).map_err(|e| e.to_string())?;
-    std::fs::write(wav_path.with_extension("json"), json).map_err(|e| e.to_string())
+    lectures::write_safely(&wav_path.with_extension("json"), json)
 }
 
 // where every recording, transcript and export lives
@@ -125,11 +127,17 @@ fn start_recording(app: tauri::AppHandle, state: State<AppState>, folder: Option
     }
 
     // make sure the folder exists (Documents/Lecture, or a course folder in it)
-    let lecture_folder = lecture_subfolder(&app, folder.as_deref())?;
-    std::fs::create_dir_all(&lecture_folder).map_err(|e| e.to_string())?;
+    let save_in = lecture_subfolder(&app, folder.as_deref())?;
+    std::fs::create_dir_all(&save_in).map_err(|e| e.to_string())?;
 
-    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-    let path = lecture_folder.join(format!("lecture-{timestamp}.wav"));
+    // named after now, or the next second no other lecture has (Record right after Stop, or
+    // an import that went a few seconds ahead). a taken name would write over that lecture
+    let taken = lectures::taken_times(&lecture_folder(&app)?);
+    let mut timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    while taken.contains(&timestamp) || save_in.join(format!("lecture-{timestamp}.wav")).exists() {
+        timestamp += 1;
+    }
+    let path = save_in.join(format!("lecture-{timestamp}.wav"));
 
     // the recorder shares its audio with the transcriber as it goes
     let pending = Arc::new(Mutex::new(Vec::new()));
@@ -151,34 +159,47 @@ fn start_recording(app: tauri::AppHandle, state: State<AppState>, folder: Option
         )
     });
 
-    *recording = Some(ActiveRecording { recording: new_recording, live });
+    *recording = Some(ActiveRecording { recording: new_recording, live, path: path.clone() });
     // so anything heavy (like Pro's lecture naming) can stay out of the way during class
     let _ = app.emit("recording-changed", true);
     Ok(path.display().to_string())
 }
 
 #[tauri::command]
-async fn stop_recording(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<StoppedRecording, String> {
-    let active = state.recording.lock().unwrap().take().ok_or("Not recording")?;
-    let _ = app.emit("recording-changed", false);
+async fn stop_recording(app: tauri::AppHandle) -> Result<StoppedRecording, String> {
+    finish_recording(&app).await
+}
 
-    // finishing the last minute of transcription takes a few seconds, so do it off the main thread
-    let (path, marks, lines) = tauri::async_runtime::spawn_blocking(move || {
-        let (path, marks) = active.recording.stop()?;
+// Stop, and quitting during class. if anything goes wrong the sound is still on disk, and it's
+// picked up and transcribed the next time Lecture opens (leftover_recordings)
+async fn finish_recording(app: &tauri::AppHandle) -> Result<StoppedRecording, String> {
+    let active = app.state::<AppState>().recording.lock().unwrap().take().ok_or("Not recording")?;
+
+    // finishing the last minute of transcription takes a few seconds, so do it off the main thread.
+    // the transcriber is always told to finish, even when the recorder failed, or it would keep going
+    let finished = tauri::async_runtime::spawn_blocking(move || {
+        let stopped = active.recording.stop();
         let lines = active.live.and_then(|live| live.finish().ok());
-        Ok::<_, String>((path, marks, lines))
+        stopped.map(|(path, marks)| (path, marks, lines))
     })
-    .await
-    .map_err(|e| e.to_string())??;
+    .await;
+    // only now is whisper done, so Pro's language model can't start while it's still going
+    let _ = app.emit("recording-changed", false);
+    let kept = "The sound is kept, and Lecture will transcribe it the next time it opens";
+    let (path, marks, lines) = finished
+        .map_err(|e| e.to_string())
+        .and_then(|stopped| stopped)
+        .map_err(|e| format!("Couldn't finish saving the recording ({e}). {kept}"))?;
 
     // keep the marks next to the recording so they survive restarts
     let marks_json = serde_json::to_string(&marks).map_err(|e| e.to_string())?;
-    std::fs::write(path.with_extension("marks.json"), marks_json).map_err(|e| e.to_string())?;
+    lectures::write_safely(&path.with_extension("marks.json"), marks_json)
+        .map_err(|e| format!("Couldn't save the marks ({e}). {kept}"))?;
 
     let transcript = match lines {
         Some(lines) => {
             let transcript = make_transcript(&path, None, lines, &marks);
-            save_transcript(&path, &transcript)?;
+            save_transcript(&path, &transcript).map_err(|e| format!("Couldn't save the transcript ({e}). {kept}"))?;
             let _ = app.emit("lecture-transcribed", path.display().to_string());
             Some(transcript)
         }
@@ -836,6 +857,57 @@ fn set_class_date(app: tauri::AppHandle, path: String, at: Option<u64>) -> Resul
     save_transcript(&wav_path, &transcript)
 }
 
+// recordings from a class the app quit or crashed during, fixed up and ready to transcribe
+#[derive(serde::Serialize)]
+struct Leftover {
+    path: String,
+    length_ms: i64,
+}
+
+#[tauri::command]
+fn leftover_recordings(app: tauri::AppHandle, state: State<AppState>) -> Result<Vec<Leftover>, String> {
+    let recording_now = state.recording.lock().unwrap().as_ref().map(|active| active.path.clone());
+    Ok(lectures::leftover_recordings(&lecture_folder(&app)?, recording_now.as_deref())
+        .into_iter()
+        .map(|(path, length_ms)| Leftover { path: path.display().to_string(), length_ms })
+        .collect())
+}
+
+fn recording(app: &tauri::AppHandle) -> bool {
+    app.state::<AppState>().recording.lock().unwrap().is_some()
+}
+
+// quitting or closing the window during class asks first. a stray ⌘Q shouldn't end the class
+static ASKING_TO_QUIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn ask_before_quitting(app: &tauri::AppHandle) {
+    use std::sync::atomic::Ordering::SeqCst;
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    // one question at a time, however many times you press ⌘Q
+    if ASKING_TO_QUIT.swap(true, SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    app.dialog()
+        .message("You're recording. Stop and save the lecture, then quit?")
+        .title("Lecture is recording")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom("Stop and quit".into(), "Keep recording".into()))
+        .show(move |stop| {
+            ASKING_TO_QUIT.store(false, SeqCst);
+            if !stop {
+                return;
+            }
+            tauri::async_runtime::spawn(async move {
+                // even if saving fails, the sound is on disk and comes back next time
+                if let Err(error) = finish_recording(&app).await {
+                    eprintln!("stopping before quitting: {error}");
+                }
+                app.exit(0);
+            });
+        });
+}
+
 #[tauri::command]
 fn list_lectures(app: tauri::AppHandle) -> Result<Vec<LectureSummary>, String> {
     Ok(lectures::list_lectures(&lecture_folder(&app)?))
@@ -988,6 +1060,7 @@ fn start(context: tauri::Context<tauri::Wry>, pro_features: Option<tauri::plugin
             import_media,
             pick_recordings,
             set_class_date,
+            leftover_recordings,
             set_full_speed,
             already_imported,
             rename_exam,
@@ -1014,8 +1087,26 @@ fn start(context: tauri::Context<tauri::Wry>, pro_features: Option<tauri::plugin
             download_model,
             use_model
         ])
-        .run(context)
-        .expect("error while running tauri application");
+        .on_window_event(|window, event| {
+            // the red button during class
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if recording(window.app_handle()) {
+                    api.prevent_close();
+                    ask_before_quitting(window.app_handle());
+                }
+            }
+        })
+        .build(context)
+        .expect("error while running tauri application")
+        .run(|app, event| {
+            // ⌘Q (or Quit from the menu) during class
+            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+                if recording(app) {
+                    api.prevent_exit();
+                    ask_before_quitting(app);
+                }
+            }
+        });
 }
 
 #[cfg(test)]
