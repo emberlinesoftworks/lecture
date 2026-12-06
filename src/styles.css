@@ -2963,6 +2963,66 @@ body.dragging-lecture * {
   font-size: 14.5px;
 }
 
+/* under Record until the first lecture: check your school's policy */
+.record-policy {
+  max-width: 420px;
+  margin: 0;
+  color: var(--text-faint);
+  font-size: 12.5px;
+  line-height: 1.5;
+  text-align: center;
+}
+
+.record-policy[hidden] {
+  display: none;
+}
+
+/* about, at the bottom of the Speech model screen. closed unless you open it */
+.about {
+  width: 100%;
+  max-width: 520px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.about[hidden] {
+  display: none;
+}
+
+.about summary {
+  cursor: pointer;
+  color: var(--text-muted);
+}
+
+.about > summary {
+  font-size: 13.5px;
+}
+
+.about-version {
+  margin: 10px 0 6px;
+  color: var(--text);
+}
+
+.about-licenses {
+  margin-top: 10px;
+}
+
+.about-licenses-text {
+  max-height: 260px;
+  margin: 8px 0 0;
+  padding: 10px 12px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
 /* lecture names (Pro) on the Speech model screen */
 .language-model {
   display: flex;

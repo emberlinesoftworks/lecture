@@ -3,3 +3,9 @@ declare module "*?url" {
   const url: string;
   export default url;
 }
+
+// and a file's text with ?raw (the license notices)
+declare module "*?raw" {
+  const text: string;
+  export default text;
+}

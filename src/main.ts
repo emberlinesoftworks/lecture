@@ -1,7 +1,9 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import temml from "temml";
+import notices from "./third-party-notices.txt?raw";
 import type { PDFDocumentLoadingTask, PDFDocumentProxy, RenderTask } from "pdfjs-dist";
 
 // a word a course fix changed. start and end count characters in the line's text
@@ -75,6 +77,8 @@ const editListButton = document.querySelector<HTMLButtonElement>("#edit-list")!;
 const recordIntoLabel = document.querySelector<HTMLElement>("#record-into-label")!;
 const recordInto = document.querySelector<HTMLSelectElement>("#record-into")!;
 const importButton = document.querySelector<HTMLButtonElement>("#import")!;
+// shown under Record until the first lecture, then it lives in About
+const recordPolicy = document.querySelector<HTMLElement>("#record-policy")!;
 const coursePage = document.querySelector<HTMLElement>("#course-page")!;
 const courseName = document.querySelector<HTMLElement>("#course-name")!;
 const courseBack = document.querySelector<HTMLButtonElement>("#course-back")!;
@@ -171,6 +175,7 @@ function setRecording(isRecording: boolean) {
   buttonLabel.textContent = isRecording ? "Stop" : "Record";
   markButton.hidden = !isRecording;
   importButton.hidden = isRecording;
+  if (isRecording) recordPolicy.hidden = true;
   recordInto.disabled = isRecording;
 
   if (isRecording) {
@@ -1466,6 +1471,7 @@ async function refreshLectureList() {
 
   sidebarEmpty.textContent = "Your lectures will show up here after you record one.";
   sidebarEmpty.hidden = lectures.length > 0 || places.length > 0 || !searchResults.hidden;
+  recordPolicy.hidden = lectures.length > 0 || recordButton.classList.contains("recording");
   highlightOpenLecture();
 }
 
@@ -4606,11 +4612,31 @@ function showSetup(firstLaunch: boolean) {
   setupBackButton.hidden = firstLaunch;
   // a choice for later, not something to decide while setting up for the first time
   fullSpeed.hidden = firstLaunch;
+  about.hidden = firstLaunch;
+  about.open = false;
+  showVersion();
   showLanguageModel(firstLaunch);
   fullSpeedBox.checked = modelStatus?.full_speed ?? false;
   showWhatsPro();
   setupError.textContent = "";
   pickModel(modelStatus?.current ?? (modelStatus?.pro ? "accurate" : "fast"));
+}
+
+// --- about: the version (so beta testers can say which build they're on) and the licenses ---
+const about = document.querySelector<HTMLDetailsElement>("#about")!;
+const aboutVersion = document.querySelector<HTMLElement>("#about-version")!;
+const aboutLicenses = document.querySelector<HTMLElement>("#about-licenses")!;
+aboutLicenses.textContent = notices;
+
+async function showVersion() {
+  let version = "";
+  try {
+    version = await getVersion();
+  } catch {
+    // still worth showing who made it
+  }
+  const pro = modelStatus?.pro ? " with Lecture Pro" : "";
+  aboutVersion.textContent = `Lecture${version ? ` ${version}` : ""}${pro}, made by Emberline Softworks`;
 }
 
 const accurateChoice = document.querySelector<HTMLButtonElement>('.model-choice[data-choice="accurate"]')!;

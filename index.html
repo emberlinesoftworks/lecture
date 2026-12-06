@@ -148,6 +148,20 @@
             <button id="setup-back" class="setup-back" type="button" hidden>Back</button>
             <button id="download" class="download-button" type="button">Download</button>
           </div>
+
+          <!-- the version, the recording note and the licenses. not on the welcome screen -->
+          <details id="about" class="about" hidden>
+            <summary>About Lecture</summary>
+            <p id="about-version" class="about-version"></p>
+            <p class="full-speed-note">
+              Before recording a class, check your school's recording policy. Some schools and professors
+              ask you to get permission first.
+            </p>
+            <details class="about-licenses">
+              <summary>Open-source licenses</summary>
+              <pre id="about-licenses" class="about-licenses-text"></pre>
+            </details>
+          </details>
         </section>
 
         <!-- a course: its subject and the words whisper keeps getting wrong -->
@@ -252,6 +266,9 @@
             Mark this moment <kbd>⌥⌘M</kbd>
           </button>
           <p id="status" class="status" role="status">Press Record when class starts. ⌥⌘M marks a moment from any app.</p>
+          <p id="record-policy" class="record-policy" hidden>
+            Before recording a class, check your school's recording policy. Some professors ask you to get permission first.
+          </p>
           <div id="transcribe-bar" class="transcribe-bar" role="progressbar" aria-label="Transcribing" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden><span></span></div>
           <p id="progress" class="progress"></p>
         </section>
