@@ -1470,10 +1470,20 @@ function highlightOpenLecture() {
   }
 }
 
+// the list is being used: a name being typed, or a row's ⋯ menu (or class date box) open.
+// redrawing would throw the name away, or leave the menu floating with nothing under it
+function sidebarInUse() {
+  return namingInSidebar() || (openMenuBox !== null && menuAnchor !== null && lectureList.contains(menuAnchor));
+}
+// a redraw put off until the menu closes (editInPlace redraws when the name is done anyway)
+let redrawWhenMenuCloses = false;
+
 async function refreshLectureList() {
-  // an import or a finished transcript would redraw the list and throw away a name being
-  // typed. editInPlace refreshes when the name is done anyway
-  if (namingInSidebar()) return;
+  // an import or a finished transcript would otherwise redraw the list under you
+  if (sidebarInUse()) {
+    redrawWhenMenuCloses = true;
+    return;
+  }
   const [lectures, allPlaces] = await Promise.all([
     invoke<LectureSummary[]>("list_lectures"),
     invoke<Place[]>("list_places"),
@@ -1482,6 +1492,11 @@ async function refreshLectureList() {
   allLectures = lectures;
   await loadNameSuggestions(lectures);
   updateRecordInto();
+  // reading every lecture takes a moment, and a rename or a menu may have started meanwhile
+  if (sidebarInUse()) {
+    redrawWhenMenuCloses = true;
+    return;
+  }
   lectureList.replaceChildren();
 
   // courses and folders first, then whatever isn't in one (new recordings land there)
@@ -3390,6 +3405,10 @@ function closeMenu() {
   menuAnchor?.setAttribute("aria-expanded", "false");
   menuAnchor?.classList.remove("menu-open");
   menuAnchor = null;
+  if (redrawWhenMenuCloses) {
+    redrawWhenMenuCloses = false;
+    refreshLectureList().catch((error) => (statusText.textContent = String(error)));
+  }
 }
 
 function openMenu(anchor: HTMLElement, items: MenuItem[]) {

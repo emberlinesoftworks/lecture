@@ -97,6 +97,17 @@ fn lecture_file(app: &tauri::AppHandle, path: &str) -> Result<PathBuf, String> {
     if sneaky || !(1..=3).contains(&depth) {
         return Err("That file isn't in the Lecture folder".into());
     }
+    // only a lecture's own recording (lecture-<time>.wav), like Pro's check. anything else in
+    // there, like a course's settings file, is never deleted, exported or written to through this
+    if lectures::recorded_at(&path) == 0 || path.extension().is_none_or(|ext| ext != "wav") {
+        return Err("That isn't a lecture".into());
+    }
+    // a link inside the folder can't lead somewhere outside it
+    if let (Ok(real), Ok(real_folder)) = (path.canonicalize(), folder.canonicalize()) {
+        if !real.starts_with(&real_folder) {
+            return Err("That file isn't in the Lecture folder".into());
+        }
+    }
     Ok(path)
 }
 
@@ -562,7 +573,10 @@ fn urlencoding_decode(text: &str) -> String {
 
 #[tauri::command]
 fn delete_lecture(app: tauri::AppHandle, path: String) -> Result<(), String> {
-    lectures::delete_lecture(&lecture_file(&app, &path)?)
+    lectures::delete_lecture(&lecture_file(&app, &path)?)?;
+    // anything else kept about it (Pro's notes and flashcards) can go too
+    let _ = app.emit("lecture-deleted", path);
+    Ok(())
 }
 
 #[tauri::command]

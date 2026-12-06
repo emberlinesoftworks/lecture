@@ -13,8 +13,9 @@ fn main() {
         std::process::exit(1);
     }
 
-    // no progress needed here
-    let lines = transcriber::transcribe(Path::new(&args[1]), Path::new(&args[2]), std::sync::Arc::new(|_| {}))
+    // no progress needed here, and it's never cancelled
+    static NEVER_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let lines = transcriber::transcribe(Path::new(&args[1]), Path::new(&args[2]), std::sync::Arc::new(|_| {}), &NEVER_STOP)
         .expect("transcription failed");
 
     println!("\nTranscript:");
