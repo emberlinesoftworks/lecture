@@ -112,6 +112,8 @@ const meter = document.querySelector<HTMLElement>("#meter")!;
 const recorder = document.querySelector<HTMLElement>("#recorder")!;
 const setup = document.querySelector<HTMLElement>("#setup")!;
 const setupTitle = document.querySelector<HTMLElement>("#setup-title")!;
+const setupText = document.querySelector<HTMLElement>("#setup-text")!;
+const WELCOME_TEXT = setupText.textContent?.replace(/\s+/g, " ").trim() ?? "";
 const modelChoices = document.querySelectorAll<HTMLButtonElement>(".model-choice");
 const downloadButton = document.querySelector<HTMLButtonElement>("#download")!;
 const setupBackButton = document.querySelector<HTMLButtonElement>("#setup-back")!;
@@ -120,7 +122,6 @@ const downloadAmount = document.querySelector<HTMLElement>("#download-amount")!;
 const downloadFill = document.querySelector<HTMLElement>("#download-fill")!;
 const setupError = document.querySelector<HTMLElement>("#setup-error")!;
 const modelButton = document.querySelector<HTMLButtonElement>("#model-button")!;
-const modelName = document.querySelector<HTMLElement>("#model-name")!;
 
 let startTime = 0;
 let timerInterval: number | undefined;
@@ -594,37 +595,48 @@ type ExamNote = {
 };
 
 const NEXT_EXAM = "Next exam";
-const NOT_ABOUT_AN_EXAM = "not-about-an-exam";
-const SORT_AUTOMATICALLY = "sort-automatically";
 
-// the menu on each exam note: which exam it's about. a wrong guess gets fixed once and stays fixed
-function moveMenu(path: string, atMs: number, current: string, chosen: boolean, exams: CourseExam[], done: () => void) {
-  const menu = document.createElement("select");
-  menu.className = "exam-move";
-  menu.setAttribute("aria-label", "Which exam this is about");
-  const add = (value: string, label: string) => menu.append(new Option(label, value));
-  for (const exam of exams) add(exam.name, exam.name);
-  if (!exams.some((exam) => exam.name === current)) add(current, current);
-  if (current !== NEXT_EXAM) add(NEXT_EXAM, NEXT_EXAM);
-  add(NOT_ABOUT_AN_EXAM, "Not about an exam");
-  if (chosen) add(SORT_AUTOMATICALLY, "Sort automatically");
-  menu.value = current;
-  menu.addEventListener("change", async () => {
-    const value = menu.value;
-    try {
-      await invoke("choose_exam", {
-        path,
-        atMs,
-        exam: value === NOT_ABOUT_AN_EXAM || value === SORT_AUTOMATICALLY ? null : value,
-        added: false,
-        clear: value === SORT_AUTOMATICALLY,
-      });
-      done();
-    } catch (error) {
-      statusText.textContent = String(error);
-    }
+// the menu on each exam note: which exam it's about. a wrong guess gets fixed once and stays fixed.
+// on the course page it can also start a new exam, and the note goes under it once it's added
+function moveMenu(
+  path: string,
+  atMs: number,
+  current: string,
+  chosen: boolean,
+  // every exam it could go under: the ones you added and the ones the professor named ("Test 4")
+  known: string[],
+  done: () => void,
+  newExam?: () => void,
+) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "exam-move";
+  button.setAttribute("aria-label", `Which exam this is about: ${current}`);
+  button.setAttribute("aria-haspopup", "menu");
+  const label = document.createElement("span");
+  label.textContent = current;
+  button.append(label);
+  button.insertAdjacentHTML("beforeend", icons.chevron);
+
+  const move = (exam: string | null, clear = false) => async () => {
+    await invoke("choose_exam", { path, atMs, exam, added: false, clear });
+    done();
+  };
+  button.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const names = [...new Set(known)];
+    if (!names.includes(current)) names.push(current);
+    if (!names.includes(NEXT_EXAM)) names.push(NEXT_EXAM);
+    const items: MenuItem[] = names.map((name) => ({
+      label: name === current ? `✓ ${name}` : name,
+      run: name === current ? () => {} : move(name),
+    }));
+    items.push({ label: "Not about an exam", run: move(null) });
+    if (chosen) items.push({ label: "Sort automatically", run: move(null, true) });
+    if (newExam) items.push({ label: "New exam…", run: newExam });
+    openMenu(button, items);
   });
-  return menu;
+  return button;
 }
 
 // the little labels on an exam note
@@ -697,7 +709,8 @@ function showExamNotes(notes: ExamNote[]) {
       item.append(button);
       if (lectureCourse) {
         const path = currentPath;
-        item.append(moveMenu(path, note.start_ms, note.exams[0] ?? NEXT_EXAM, note.chosen, lectureCourse.exams, () => loadExamNotes(path)));
+        const known = [...lectureCourse.exams.map((exam) => exam.name), ...notes.flatMap((other) => other.exams)];
+        item.append(moveMenu(path, note.start_ms, note.exams[0] ?? NEXT_EXAM, note.chosen, known, () => loadExamNotes(path)));
       }
       return item;
     }),
@@ -1678,6 +1691,7 @@ function showTitleSuggestion() {
   const working = namingNow.has(currentPath);
   suggestNameButton.textContent = working ? "Cancel" : "Suggest a name";
   suggestNameButton.title = working ? "Stop suggesting a name" : "Read the transcript and suggest a name for this lecture";
+  showLectureActions();
   const line = buildNameSuggestion(currentPath);
   if (line) titleSuggestion.append(line);
 }
@@ -3042,12 +3056,19 @@ async function drawDecks() {
   );
   if (drawing !== decksDrawn || studying) return;
 
-  // course (or top folder) → its decks, in the same order as the sidebar
-  const groups = new Map<string, { name: string; decks: HTMLElement[] }>();
+  // course (or top folder) → the decks right in it ("") first, then each folder's in sidebar
+  // order, so 6.1 and 6.2 don't end up shuffled together. the ones right in it go first, since
+  // after the folders they'd look like part of the last one
+  type DeckGroup = { name: string; folders: Map<string, { name: string; decks: HTMLElement[] }> };
+  const groups = new Map<string, DeckGroup>();
   for (const place of places.filter((place) => !place.path.includes("/"))) {
-    groups.set(place.path, { name: place.name, decks: [] });
+    const folders = new Map<string, { name: string; decks: HTMLElement[] }>([["", { name: "", decks: [] }]]);
+    for (const inner of places.filter((other) => other.path.startsWith(`${place.path}/`))) {
+      folders.set(inner.path, { name: inner.name, decks: [] });
+    }
+    groups.set(place.path, { name: place.name, folders });
   }
-  groups.set("", { name: "Not in a course", decks: [] });
+  groups.set("", { name: "Not in a course", folders: new Map([["", { name: "", decks: [] }]]) });
 
   let cardTotal = 0;
   let deckTotal = 0;
@@ -3062,23 +3083,35 @@ async function drawDecks() {
     }
     const top = lecture.folder?.split("/")[0] ?? "";
     const group = groups.get(top) ?? groups.get("")!;
-    group.decks.push(buildDeck(lecture, count, making));
+    const folder = group.folders.get(lecture.folder?.includes("/") ? lecture.folder : "") ?? group.folders.get("")!;
+    folder.decks.push(buildDeck(lecture, count, making));
     cardTotal += count;
     if (count > 0) deckTotal++;
   });
 
   deckGroups.replaceChildren();
   for (const group of groups.values()) {
-    if (group.decks.length === 0) continue;
+    const filled = [...group.folders.values()].filter((folder) => folder.decks.length > 0);
+    if (filled.length === 0) continue;
     const section = document.createElement("section");
     section.className = "deck-group";
     const heading = document.createElement("h2");
     heading.className = "deck-group-name";
     heading.textContent = group.name;
-    const grid = document.createElement("div");
-    grid.className = "deck-grid";
-    grid.append(...group.decks);
-    section.append(heading, grid);
+    section.append(heading);
+    for (const folder of filled) {
+      // a folder's name over its decks. the ones right in the course need none
+      if (folder.name) {
+        const name = document.createElement("h3");
+        name.className = "deck-folder-name";
+        name.textContent = folder.name;
+        section.append(name);
+      }
+      const grid = document.createElement("div");
+      grid.className = "deck-grid";
+      grid.append(...folder.decks);
+      section.append(grid);
+    }
     deckGroups.append(section);
   }
 
@@ -3302,7 +3335,141 @@ const icons = {
   spark: svgIcon('<path d="M10 3.5l1.6 4.9 4.9 1.6-4.9 1.6L10 16.5l-1.6-4.9L3.5 10l4.9-1.6z" />'),
   check: svgIcon('<path d="M4.5 10.5l3.5 3.5 7.5-8" />'),
   cross: svgIcon('<path d="M5.5 5.5l9 9M14.5 5.5l-9 9" />'),
+  more: svgIcon('<circle cx="5" cy="10" r="1.1" /><circle cx="10" cy="10" r="1.1" /><circle cx="15" cy="10" r="1.1" />'),
 };
+
+// --- the open lecture's Suggest a name, Transcribe again and Export live in a ⋯ by its title.
+// one that's running stays out as Cancel, so it can always be stopped ---
+const lectureActionButtons = [suggestNameButton, retranscribeButton, exportButton];
+
+function showLectureActions() {
+  for (const button of [suggestNameButton, retranscribeButton]) {
+    button.classList.toggle("out", !button.hidden && (button.textContent ?? "").startsWith("Cancel"));
+  }
+}
+
+// the buttons stay where they are (hidden), the menu just presses them
+const lectureMore = moreButton("More for this lecture", () =>
+  lectureActionButtons
+    .filter((button) => !button.hidden && !button.classList.contains("out"))
+    .map((button) => ({ label: button.textContent ?? "", disabled: button.disabled, run: () => button.click() })),
+);
+document.querySelector(".playback-actions")!.append(lectureMore);
+
+// --- a small menu under a ⋯ button, for things you don't need all the time ---
+// an item with `ask` needs a second click (it says the question first), so a slip doesn't
+// delete anything.
+// a heading is just a label over the items after it
+type MenuItem = { label: string; run: () => unknown; ask?: string; disabled?: boolean } | { heading: string };
+
+let openMenuBox: HTMLElement | null = null;
+let menuAnchor: HTMLElement | null = null;
+
+function closeMenu() {
+  if (!openMenuBox) return;
+  openMenuBox.remove();
+  openMenuBox = null;
+  menuAnchor?.setAttribute("aria-expanded", "false");
+  menuAnchor?.classList.remove("menu-open");
+  menuAnchor = null;
+}
+
+function openMenu(anchor: HTMLElement, items: MenuItem[]) {
+  // the same button again closes it
+  const same = menuAnchor === anchor;
+  closeMenu();
+  if (same || items.length === 0) return;
+
+  const box = document.createElement("div");
+  box.className = "menu";
+  box.setAttribute("role", "menu");
+  for (const entry of items) {
+    if ("heading" in entry) {
+      const heading = document.createElement("p");
+      heading.className = "menu-heading";
+      heading.textContent = entry.heading;
+      box.append(heading);
+      continue;
+    }
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = "menu-item";
+    item.setAttribute("role", "menuitem");
+    item.textContent = entry.label;
+    item.disabled = entry.disabled ?? false;
+    item.addEventListener("click", () => {
+      if (entry.ask && !item.classList.contains("confirming")) {
+        item.classList.add("confirming");
+        item.textContent = entry.ask;
+        return;
+      }
+      closeMenu();
+      Promise.resolve()
+        .then(entry.run)
+        .catch((error) => (statusText.textContent = String(error)));
+    });
+    box.append(item);
+  }
+  document.body.append(box);
+  openMenuBox = box;
+  menuAnchor = anchor;
+  anchor.setAttribute("aria-expanded", "true");
+  anchor.classList.add("menu-open");
+
+  // under the button, lined up with its right edge, or above it if there's no room below
+  const at = anchor.getBoundingClientRect();
+  const size = box.getBoundingClientRect();
+  const left = Math.max(8, Math.min(at.right - size.width, window.innerWidth - size.width - 8));
+  const below = at.bottom + 4 + size.height < window.innerHeight - 8;
+  box.style.left = `${left}px`;
+  box.style.top = `${below ? at.bottom + 4 : Math.max(8, at.top - 4 - size.height)}px`;
+  box.querySelector<HTMLButtonElement>(".menu-item:not(:disabled)")?.focus();
+}
+
+// a click anywhere else, Escape, scrolling or leaving the window closes it
+document.addEventListener(
+  "pointerdown",
+  (event) => {
+    if (!openMenuBox) return;
+    const target = event.target as Node;
+    if (openMenuBox.contains(target) || menuAnchor?.contains(target)) return;
+    closeMenu();
+  },
+  true,
+);
+document.addEventListener("scroll", (event) => {
+  if (openMenuBox && !openMenuBox.contains(event.target as Node)) closeMenu();
+}, true);
+window.addEventListener("blur", closeMenu);
+window.addEventListener("resize", closeMenu);
+document.addEventListener("keydown", (event) => {
+  if (!openMenuBox) return;
+  if (event.key === "Escape") {
+    const anchor = menuAnchor;
+    closeMenu();
+    anchor?.focus();
+    event.stopPropagation();
+    return;
+  }
+  if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+  event.preventDefault();
+  const choices = [...openMenuBox.querySelectorAll<HTMLButtonElement>(".menu-item:not(:disabled)")];
+  const at = choices.indexOf(document.activeElement as HTMLButtonElement);
+  const next = event.key === "ArrowDown" ? at + 1 : at - 1;
+  choices[(next + choices.length) % choices.length]?.focus();
+}, true);
+
+function moreButton(label: string, items: () => MenuItem[]) {
+  const button = iconButton(icons.more, label);
+  button.classList.add("more-button");
+  button.setAttribute("aria-haspopup", "menu");
+  button.setAttribute("aria-expanded", "false");
+  button.addEventListener("click", (event) => {
+    event.stopPropagation();
+    openMenu(button, items());
+  });
+  return button;
+}
 
 function iconButton(icon: string, label: string) {
   const button = document.createElement("button");
@@ -3333,7 +3500,9 @@ function buildLecture(lecture: LectureSummary) {
   details.textContent = lectureDetails(lecture);
 
   button.append(name);
-  if (lecture.preview) button.append(preview);
+  // the first words are only worth the space when there's no name to tell lectures apart
+  // (free, or before a name is picked). a named lecture is two lines shorter in the list
+  if (lecture.preview && !lecture.title) button.append(preview);
   button.append(details);
   button.addEventListener("click", () => openFromList(lecture.path));
   item.append(button);
@@ -3365,8 +3534,7 @@ function buildEditableLecture(lecture: LectureSummary) {
   details.textContent = lectureDetails(lecture);
   text.append(title, details);
 
-  const rename = iconButton(icons.pencil, `Rename ${name}`);
-  rename.addEventListener("click", () => {
+  const rename = () => {
     // its name is saved with the transcript, which isn't there yet (and an import names it
     // after the file when it's done)
     if (busyLectures.has(lecture.path)) {
@@ -3379,29 +3547,9 @@ function buildEditableLecture(lecture: LectureSummary) {
       // you named it yourself, so a suggestion would only be in the way
       await forgetNameSuggestion(lecture.path);
     });
-  });
+  };
 
-  const addTo = document.createElement("select");
-  addTo.className = "move-select";
-  addTo.setAttribute("aria-label", `Add ${name} to a course or folder`);
-  addTo.add(new Option("Add to", "", true, true));
-  addTo.options[0].disabled = true;
-  if (lecture.folder) addTo.add(new Option("No course or folder", ""));
-  for (const place of places) {
-    if (place.path !== lecture.folder) addTo.add(new Option(placeLabel(place.path), place.path));
-  }
-  addTo.addEventListener("change", () => moveLecture(lecture.path, addTo.value || null));
-
-  // a folder icon with the real menu laid invisibly over it, so it opens the normal Mac menu
-  const addToButton = document.createElement("span");
-  addToButton.className = "icon-button move-button";
-  addToButton.title = "Add to a course or folder";
-  addToButton.innerHTML = icons.folder;
-  addToButton.append(addTo);
-  addToButton.hidden = addTo.options.length === 1;
-
-  const remove = iconButton(icons.trash, `Delete ${name}`);
-  askFirst(remove, "Delete?", async () => {
+  const remove = async () => {
     if (busyLectures.has(lecture.path)) {
       statusText.textContent = "It's still transcribing. Cancel that first, or delete it when it's done";
       return;
@@ -3410,6 +3558,28 @@ function buildEditableLecture(lecture: LectureSummary) {
     if (currentPath === lecture.path) forgetOpenLecture();
     statusText.textContent = "Moved to the Trash. You can put it back from the Trash in Finder";
     await refreshLectureList();
+  };
+
+  // everything you can do to it, in one ⋯ so the name has room
+  const more = moreButton(`More for ${name}`, () => {
+    const items: MenuItem[] = [{ label: "Rename", run: rename }];
+    if (proNames) {
+      const working = namingNow.has(lecture.path);
+      items.push({
+        label: working ? "Stop suggesting a name" : "Suggest a name",
+        run: () => (working ? cancelJob("name", lecture.path) : askForSuggestedName(lecture.path)),
+      });
+    }
+    const elsewhere = places.filter((place) => place.path !== lecture.folder);
+    if (elsewhere.length > 0 || lecture.folder) {
+      items.push({ heading: "Move to" });
+      if (lecture.folder) items.push({ label: "No course or folder", run: () => moveLecture(lecture.path, null) });
+      for (const place of elsewhere) {
+        items.push({ label: placeLabel(place.path), run: () => moveLecture(lecture.path, place.path) });
+      }
+    }
+    items.push({ label: "Delete", ask: "Delete? Click again", run: remove });
+    return items;
   });
 
   item.addEventListener("pointerdown", (event) => startPress(event, item));
@@ -3420,17 +3590,11 @@ function buildEditableLecture(lecture: LectureSummary) {
 
   const actions = document.createElement("div");
   actions.className = "row-actions";
-  actions.append(rename);
+  actions.append(more);
   if (proNames) {
-    const suggest = iconButton(icons.spark, `Suggest a name for ${name}`);
-    suggest.classList.add("suggest-button");
-    showSparkState(suggest, lecture.path);
-    suggest.addEventListener("click", () => askForSuggestedName(lecture.path));
-    actions.append(suggest);
     const suggestion = buildNameSuggestion(lecture.path);
     if (suggestion) text.append(suggestion);
   }
-  actions.append(addToButton, remove);
   item.append(grip, text, actions);
   return item;
 }
@@ -3477,7 +3641,8 @@ function buildPlace(place: Place, lectures: LectureSummary[]) {
   actions.className = "row-actions";
   header.append(toggle, actions);
 
-  if (place.course) {
+  // in Edit, word fixes go in the ⋯ with everything else
+  if (place.course && !editing) {
     const words = iconButton(icons.words, `${place.name} word fixes`);
     words.classList.add("course-button");
     words.addEventListener("click", () => openCourse(place.path));
@@ -3495,45 +3660,28 @@ function buildPlace(place: Place, lectures: LectureSummary[]) {
 
   if (editing) {
     // a folder inside, only from the top level (one level deep)
-    if (!place.path.includes("/")) {
-      const addFolder = iconButton(icons.newFolder, `New folder in ${place.name}`);
-      addFolder.addEventListener("click", () => {
-        closedFolders.delete(place.path);
-        list.hidden = false;
-        askForName(list, "Folder name", (newName) =>
-          invoke("create_place", { name: newName, parent: place.path, course: false }),
-        );
-      });
-      actions.append(addFolder);
-    }
+    const addFolder = () => {
+      closedFolders.delete(place.path);
+      list.hidden = false;
+      askForName(list, "Folder name", (newName) =>
+        invoke("create_place", { name: newName, parent: place.path, course: false }),
+      );
+    };
 
     // a course can go back to being a plain folder (its lectures stay)
-    if (place.course) {
-      const makeFolder = iconButton(icons.folder, `Make ${place.name} a folder`);
-      askFirst(makeFolder, "Make it a folder?", async () => {
-        await invoke("make_folder", { folder: place.path });
-        if (openCourseName === place.path && !coursePage.hidden) closeCourse();
-        await refreshLectureList();
-      });
-      actions.append(makeFolder);
-    }
+    const makeFolder = async () => {
+      await invoke("make_folder", { folder: place.path });
+      if (openCourseName === place.path && !coursePage.hidden) closeCourse();
+      await refreshLectureList();
+    };
 
     // a plain folder at the top can become a course
-    if (!place.course && !place.path.includes("/")) {
-      const makeCourse = iconButton(icons.course, `Make ${place.name} a course`);
-      makeCourse.addEventListener("click", async () => {
-        try {
-          await invoke("make_course", { folder: place.path });
-          await refreshLectureList();
-        } catch (error) {
-          statusText.textContent = String(error);
-        }
-      });
-      actions.append(makeCourse);
-    }
+    const makeCourse = async () => {
+      await invoke("make_course", { folder: place.path });
+      await refreshLectureList();
+    };
 
-    const rename = iconButton(icons.pencil, `Rename ${place.name}`);
-    rename.addEventListener("click", () => {
+    const rename = () => {
       const busy = whyPlaceIsBusy(place.path);
       if (busy) {
         statusText.textContent = busy;
@@ -3548,10 +3696,9 @@ function buildPlace(place: Place, lectures: LectureSummary[]) {
         // the open lecture's path has the name in it
         if (currentPath.includes(`/${place.path}/`)) await openLecture(currentPath.replace(`/${place.path}/`, `/${renamed}/`));
       });
-    });
+    };
 
-    const remove = iconButton(icons.trash, `Remove ${place.name}`);
-    askFirst(remove, total > 0 ? "Remove? Lectures stay" : "Remove?", async () => {
+    const remove = async () => {
       const busy = whyPlaceIsBusy(place.path);
       if (busy) {
         statusText.textContent = busy;
@@ -3562,8 +3709,21 @@ function buildPlace(place: Place, lectures: LectureSummary[]) {
       saveClosedFolders();
       if (currentPath.includes(`/${place.path}/`)) forgetOpenLecture();
       await refreshLectureList();
-    });
-    actions.append(rename, remove);
+    };
+
+    const atTheTop = !place.path.includes("/");
+    actions.append(
+      moreButton(`More for ${place.name}`, () => {
+        const items: MenuItem[] = [];
+        if (place.course) items.push({ label: "Word fixes and exams", run: () => openCourse(place.path) });
+        items.push({ label: "Rename", run: rename });
+        if (atTheTop) items.push({ label: "New folder inside", run: addFolder });
+        if (place.course) items.push({ label: "Make it a folder", ask: "Make it a folder? Click again", run: makeFolder });
+        if (!place.course && atTheTop) items.push({ label: "Make it a course", run: makeCourse });
+        items.push({ label: "Remove", ask: total > 0 ? "Remove? Lectures stay. Click again" : "Remove? Click again", run: remove });
+        return items;
+      }),
+    );
   }
 
   list.hidden = !open || (own.length === 0 && inside.length === 0);
@@ -3864,6 +4024,8 @@ type FolderDrag = {
   ghost?: HTMLElement;
   // where it would go: a top level course or folder, "" for the top, null for nowhere
   into: string | null;
+  // why it can't go into the course or folder it's over, shown on the ghost and after the drop
+  refused: string | null;
 };
 
 let folderDrag: FolderDrag | undefined;
@@ -3881,7 +4043,18 @@ function startFolderPress(event: PointerEvent, header: HTMLElement, place: Place
     offsetY: event.clientY - box.top,
     pointerId: event.pointerId,
     into: null,
+    refused: null,
   };
+}
+
+// courses stay at the top, and folders only go one level deep, so a folder with folders in it
+// can't go into anything. same rules as move_place in rust, said before you let go
+function whyItStaysAtTheTop(place: Place): string | null {
+  if (place.course) return `${place.name} is a course, so it stays at the top`;
+  const inside = places.filter((other) => other.path.startsWith(`${place.path}/`)).map((other) => other.name);
+  if (inside.length === 0) return null;
+  const which = inside.length <= 3 ? joinNames(inside) : `${inside.slice(0, 2).join(", ")} and the others`;
+  return `${place.name} has folders inside it, so it stays at the top. Drag ${which} in one at a time instead`;
 }
 
 // a top level course or folder under the mouse that it can go into, or the top itself
@@ -3922,9 +4095,27 @@ document.addEventListener("pointermove", (event) => {
   // just under the pointer, so the course it's over (and its highlight) stays in view
   current.ghost.style.transform = `translate(${event.clientX - current.offsetX + 12}px, ${event.clientY + 14}px)`;
   current.ghost.style.pointerEvents = "none";
-  current.into = folderTarget(current, event.clientX, event.clientY);
+  const target = folderTarget(current, event.clientX, event.clientY);
+  // over a course or folder it can't go into: nothing lights up, and the ghost says why
+  current.refused = target ? whyItStaysAtTheTop(current.place) : null;
+  current.into = current.refused ? null : target;
   showFolderTarget(current.into);
+  showWhyNot(current.ghost, current.refused);
 });
+
+function showWhyNot(ghost: HTMLElement, why: string | null) {
+  let note = ghost.querySelector<HTMLElement>(".drag-ghost-note");
+  if (!why) {
+    note?.remove();
+    return;
+  }
+  if (!note) {
+    note = document.createElement("p");
+    note.className = "drag-ghost-note";
+    ghost.append(note);
+  }
+  note.textContent = why;
+}
 
 async function endFolderDrag(drop: boolean) {
   const current = folderDrag;
@@ -3936,6 +4127,8 @@ async function endFolderDrag(drop: boolean) {
   current.header.classList.remove("drop-slot");
   document.body.classList.remove("dragging-lecture");
   showFolderTarget(null);
+  // let go over a course it can't go into: say why where it stays readable
+  if (drop && current.refused) statusText.textContent = current.refused;
   if (!drop || current.into === null) return;
 
   const into = current.into || null;
@@ -4045,30 +4238,6 @@ function editInPlace(shown: HTMLElement, value: string, placeholder: string, sav
     if (event.key === "Escape") finish(false);
   });
   input.addEventListener("blur", () => finish(true));
-}
-
-// asks once before deleting, resets after a few seconds
-function askFirst(button: HTMLButtonElement, question: string, action: () => Promise<void>) {
-  const normal = button.innerHTML;
-  let timeout: number | undefined;
-
-  button.addEventListener("click", async () => {
-    if (!button.classList.contains("confirming")) {
-      button.classList.add("confirming");
-      button.textContent = question;
-      timeout = setTimeout(() => {
-        button.classList.remove("confirming");
-        button.innerHTML = normal;
-      }, 4000);
-      return;
-    }
-    clearTimeout(timeout);
-    try {
-      await action();
-    } catch (error) {
-      statusText.textContent = String(error);
-    }
-  });
 }
 
 function setEditing(on: boolean) {
@@ -4240,6 +4409,7 @@ function showRetranscribeButton() {
   retranscribeButton.textContent = here ? "Cancel" : "Transcribe again";
   retranscribeButton.title = here ? "Stop, and keep the transcript you had" : "Run this lecture through the speech model again";
   retranscribeButton.disabled = (working && !here) || importing;
+  showLectureActions();
 }
 
 // runs the lecture through the speech model again, the old transcript is kept as .before.json.
@@ -4450,6 +4620,8 @@ function updateRecordInto() {
 
 async function openCourse(folder: string) {
   if (recordButton.classList.contains("recording")) return;
+  // a note waiting for a new exam belongs to the course it was in
+  pendingExamMove = null;
   try {
     openCourseSettings = await invoke<Course>("course_settings", { folder });
   } catch (error) {
@@ -4517,6 +4689,7 @@ function drawWords() {
   );
 }
 
+// true once it's saved and read back
 async function saveCourse() {
   try {
     const changed = await invoke<number>("save_course", { folder: openCourseName, course: openCourseSettings });
@@ -4526,8 +4699,10 @@ async function saveCourse() {
     loadCourseExams();
     courseStatus.textContent = changed > 0 ? `Fixed ${changed} ${changed === 1 ? "lecture" : "lectures"}` : "";
     await refreshLectureList();
+    return true;
   } catch (error) {
     courseStatus.textContent = String(error);
+    return false;
   }
 }
 
@@ -4572,7 +4747,6 @@ type ModelStatus = {
   free_during_beta: boolean;
 };
 
-const modelLabels: Record<ModelChoice, string> = { fast: "Fast", accurate: "Most accurate" };
 let modelStatus: ModelStatus | undefined;
 let pickedModel: ModelChoice = "accurate";
 let downloading = false;
@@ -4608,7 +4782,9 @@ function showSetup(firstLaunch: boolean) {
   setup.hidden = false;
   recorder.hidden = true;
   playback.hidden = true;
-  setupTitle.textContent = firstLaunch ? "Welcome to Lecture" : "Speech model";
+  setupTitle.textContent = firstLaunch ? "Welcome to Lecture" : "Settings";
+  // the welcome words only make sense the first time
+  setupText.textContent = firstLaunch ? WELCOME_TEXT : "The speech model turns what's said into text, right on your Mac.";
   setupBackButton.hidden = firstLaunch;
   // a choice for later, not something to decide while setting up for the first time
   fullSpeed.hidden = firstLaunch;
@@ -4659,7 +4835,6 @@ async function refreshModelStatus() {
   modelStatus = await invoke<ModelStatus>("model_status");
   const current = modelStatus.current;
   modelButton.hidden = current === null;
-  if (current) modelName.textContent = modelLabels[current];
   return modelStatus;
 }
 
@@ -4850,7 +5025,10 @@ function editExam(item: HTMLLIElement, exam: CourseExam) {
   name.focus();
 }
 
-examForm.addEventListener("submit", (event) => {
+// a note waiting for the exam being added from its menu (New exam…)
+let pendingExamMove: { path: string; atMs: number } | null = null;
+
+examForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   const name = examNameInput.value.trim();
   const date = examDateInput.value;
@@ -4858,10 +5036,26 @@ examForm.addEventListener("submit", (event) => {
     courseStatus.textContent = "Give the exam a name and a date";
     return;
   }
+  // two exams with one name would be one group, and moving notes between them couldn't work
+  if ((openCourseSettings.exams ?? []).some((exam) => exam.name.toLowerCase() === name.toLowerCase())) {
+    courseStatus.textContent = `There's already an exam called ${name}`;
+    return;
+  }
   openCourseSettings.exams = [...(openCourseSettings.exams ?? []), { name, date }];
   examNameInput.value = "";
   examDateInput.value = "";
-  saveCourse();
+  const waiting = pendingExamMove;
+  pendingExamMove = null;
+  const saved = await saveCourse();
+  // only once the exam is really saved, or the note would be put under one that isn't there
+  if (saved && waiting && openCourseSettings.exams?.some((exam) => exam.name === name)) {
+    try {
+      await invoke("choose_exam", { path: waiting.path, atMs: waiting.atMs, exam: name, added: false, clear: false });
+      reloadCourse();
+    } catch (error) {
+      courseStatus.textContent = String(error);
+    }
+  }
   examNameInput.focus();
 });
 
@@ -4929,15 +5123,29 @@ function drawExamGroups(groups: ExamGroup[]) {
         button.type = "button";
         const time = document.createElement("time");
         time.className = "exam-note-when";
-        const day = new Date(note.recorded_at * 1000).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
-        time.textContent = `${day}, ${formatTime(note.start_ms)}`;
+        // the lecture's day, then how far into it (41:27 isn't a clock time)
+        const day = document.createElement("span");
+        day.textContent = new Date(note.recorded_at * 1000).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
+        const into = document.createElement("span");
+        into.className = "exam-note-into";
+        into.textContent = `${formatTime(note.start_ms)} in`;
+        time.append(day, into);
         const said = document.createElement("span");
         said.className = "exam-note-text";
         said.textContent = note.said;
         const tags = examTags(note);
         button.append(time, ...(tags ? [tags] : []), said);
         button.addEventListener("click", () => openFromList(note.path, note.line));
-        item.append(button, moveMenu(note.path, note.start_ms, group.name, note.chosen, openCourseSettings.exams ?? [], reloadCourse));
+        const startNewExam = () => {
+          // the note waits for the exam you're about to add
+          pendingExamMove = { path: note.path, atMs: note.start_ms };
+          examNameInput.focus();
+          examForm.scrollIntoView({ block: "nearest", behavior: "smooth" });
+          courseStatus.textContent = "Name the exam and pick its date, then press Add. That note goes under it";
+        };
+        // groups the professor named ("Test 4") are as good a place as the ones you added
+        const known = [...(openCourseSettings.exams ?? []).map((exam) => exam.name), ...groups.map((other) => other.name)];
+        item.append(button, moveMenu(note.path, note.start_ms, group.name, note.chosen, known, reloadCourse, startNewExam));
         list.append(item);
       }
       section.append(summary, list);

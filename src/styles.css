@@ -931,14 +931,62 @@ body.dragging-lecture * {
   outline: 2px solid var(--accent-hot);
 }
 
-/* a delete button asking "are you sure" */
-.icon-button.confirming {
-  width: auto;
-  padding: 0 8px;
-  border-color: var(--accent-hot);
-  color: var(--accent-hot);
-  font-size: 12px;
+/* the ⋯ menu: rename, move, delete and the rest, out of the way until you want them */
+.menu {
+  position: fixed;
+  z-index: 200;
+  display: flex;
+  flex-direction: column;
+  min-width: 190px;
+  max-width: 280px;
+  max-height: min(420px, calc(100vh - 16px));
+  padding: 5px;
+  overflow-y: auto;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  box-shadow: 0 14px 32px -10px rgb(0 0 0 / calc(0.9 * var(--shadow-strength)));
+}
+
+.menu-item {
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--text);
+  font-size: 13px;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
+  cursor: pointer;
+}
+
+.menu-item:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.menu-item:not(:disabled):hover,
+.menu-item:focus-visible {
+  outline: none;
+  background: var(--bg-elevated-2);
+}
+
+/* delete and the like, asking "are you sure" before the second click */
+.menu-item.confirming {
+  color: var(--accent-hot);
+}
+
+.menu-heading {
+  margin: 6px 10px 2px;
+  color: var(--text-faint);
+  font-size: 11.5px;
+}
+
+.icon-button.menu-open {
+  color: var(--text);
+  border-color: var(--line-strong);
 }
 
 .search-text {
@@ -1464,7 +1512,14 @@ body.dragging-lecture * {
   display: flex;
   flex: 0 1 auto;
   flex-wrap: wrap;
+  align-items: center;
+  align-self: flex-start;
   gap: 8px;
+}
+
+/* they're in the ⋯ menu. one that's running stays out as Cancel */
+.playback-actions .export-button:not(.out) {
+  display: none;
 }
 
 .export-button:disabled {
@@ -1503,11 +1558,8 @@ body.dragging-lecture * {
   display: flex;
   align-items: center;
   gap: 10px;
-  margin-bottom: 18px;
-  padding: 8px 14px 8px 10px;
-  border: 1px solid var(--line);
-  border-radius: 14px;
-  background: var(--bg-elevated);
+  margin-bottom: 14px;
+  padding: 2px 0;
 }
 
 .player-play,
@@ -1799,7 +1851,7 @@ body.dragging-lecture * {
 @container (max-width: 480px) {
   .player-bar {
     gap: 4px;
-    padding: 6px 8px 6px 6px;
+    padding: 2px 0;
   }
 
   .player-play {
@@ -1979,6 +2031,8 @@ body.dragging-lecture * {
 }
 
 .word-form input {
+  box-sizing: border-box;
+  height: 40px;
   min-width: 0;
   padding: 9px 12px;
   border: 1px solid var(--line-strong);
@@ -2133,7 +2187,7 @@ body.dragging-lecture * {
 .editing .lecture-row:hover > .row-actions,
 .editing .lecture-row:focus-within > .row-actions,
 .editing .lecture-row.open > .row-actions,
-.editing .row-actions:has(.confirming) {
+.editing .row-actions:has(.menu-open) {
   opacity: 1;
   pointer-events: auto;
 }
@@ -2146,6 +2200,22 @@ body.dragging-lecture * {
 /* the row being carried shouldn't show its buttons on the copy */
 .drag-ghost .row-actions {
   display: none;
+}
+
+/* on a folder being dragged over a course it can't go into. the header is a row, so the
+   note wraps onto its own line under the name */
+.drag-ghost:has(.drag-ghost-note) {
+  flex-wrap: wrap;
+}
+
+.drag-ghost-note {
+  flex-basis: 100%;
+  margin: 0;
+  padding: 0 12px 8px;
+  color: var(--accent-hot);
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: normal;
 }
 
 /* --- the recorder while reading a lecture: one slim line at the top --- */
@@ -2528,7 +2598,7 @@ body.dragging-lecture * {
   display: none;
 }
 
-.exam-notes-list button {
+.exam-notes-list button:not(.exam-move) {
   display: grid;
   grid-template-columns: 52px auto;
   column-gap: 12px;
@@ -2546,7 +2616,7 @@ body.dragging-lecture * {
   transition: background 140ms var(--ease-out);
 }
 
-.exam-notes-list button:hover {
+.exam-notes-list button:not(.exam-move):hover {
   background: color-mix(in srgb, var(--text) 4%, transparent);
 }
 
@@ -2717,12 +2787,21 @@ body.dragging-lecture * {
   max-height: none;
 }
 
-.exam-group .exam-notes-list button {
+.exam-group .exam-notes-list button:not(.exam-move) {
   grid-template-columns: 136px auto;
 }
 
 .exam-note-when {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
   white-space: nowrap;
+}
+
+/* how far into the lecture, under its day */
+.exam-note-into {
+  color: var(--text-faint);
+  font-size: 12px;
 }
 
 /* which exam a note is about, on the course page and in a lecture's list */
@@ -2734,16 +2813,38 @@ body.dragging-lecture * {
 }
 
 .exam-move {
-  max-width: 150px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 160px;
   margin-top: 5px;
-  padding: 3px 8px;
-  border: 1px solid var(--line-strong);
+  padding: 3px 6px 3px 10px;
+  border: 1px solid var(--line);
   border-radius: 8px;
-  background: var(--bg-elevated);
+  background: none;
   color: var(--text-muted);
   font: inherit;
   font-size: 12.5px;
   cursor: pointer;
+}
+
+.exam-move span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* the little chevron, pointing down */
+.exam-move svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  transform: rotate(90deg);
+}
+
+.exam-move.menu-open {
+  border-color: var(--line-strong);
+  color: var(--text);
 }
 
 .exam-move:hover,
@@ -3210,6 +3311,12 @@ body:not([data-page="cards"]) .decks-page {
   display: none;
 }
 
+/* the Record page has its own big Record button, so REC up top would be a second one.
+   hidden but still taking its room, so the tabs don't shift between pages */
+body[data-page="record"] .rec-button {
+  visibility: hidden;
+}
+
 /* on the Lectures page the recorder is only its message line (exported, transcribing...) */
 body[data-page="lectures"] .recorder > :not(.status, .progress, .transcribe-bar) {
   display: none;
@@ -3291,6 +3398,18 @@ body[data-page="lectures"].reviewing .playback {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
   gap: 14px;
+}
+
+/* 6.1, 6.2... inside a course, each over its own decks */
+.deck-folder-name {
+  margin: 4px 0 10px;
+  color: var(--text-muted);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.deck-grid + .deck-folder-name {
+  margin-top: 22px;
 }
 
 .deck {
