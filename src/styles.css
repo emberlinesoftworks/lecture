@@ -1026,13 +1026,8 @@ body.dragging-lecture * {
   transition: color 160ms var(--ease-out);
 }
 
-.model-button span {
-  color: var(--text-muted);
-}
-
 @media (hover: hover) and (pointer: fine) {
-  .model-button:hover,
-  .model-button:hover span {
+  .model-button:hover {
     color: var(--text);
   }
 }
@@ -2091,9 +2086,19 @@ body.dragging-lecture * {
 
 .course-status {
   min-height: 1.4em;
-  margin: 0;
+  margin: 8px 0 0;
   color: var(--text-muted);
   font-size: 13px;
+}
+
+/* the box Add is waiting on */
+.word-form input.needs-this {
+  border-color: var(--accent-hot);
+}
+
+/* an empty date shows a grey placeholder date; keep it clearly grey next to a real one */
+.word-form input[type="date"]:invalid::-webkit-datetime-edit {
+  color: var(--text-faint);
 }
 
 @media (max-width: 640px) {

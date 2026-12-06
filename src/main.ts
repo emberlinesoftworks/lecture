@@ -151,10 +151,13 @@ function formatTime(milliseconds: number) {
 
 // recordings are named by when they started, e.g. "Sat, Nov 14, 11:47 PM"
 function formatDate(unixSeconds: number) {
-  return new Date(unixSeconds * 1000).toLocaleString(undefined, {
+  const when = new Date(unixSeconds * 1000);
+  return when.toLocaleString(undefined, {
     weekday: "short",
     month: "short",
     day: "numeric",
+    // another year says so, or January 2019 looks like this January
+    ...(when.getFullYear() !== new Date().getFullYear() ? { year: "numeric" } : {}),
     hour: "numeric",
     minute: "2-digit",
   });
@@ -3451,8 +3454,15 @@ document.addEventListener("keydown", (event) => {
     event.stopPropagation();
     return;
   }
+  // left and right flip slides on the Slides tab, so they stop here too
+  if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+    event.preventDefault();
+    event.stopPropagation();
+    return;
+  }
   if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
   event.preventDefault();
+  event.stopPropagation();
   const choices = [...openMenuBox.querySelectorAll<HTMLButtonElement>(".menu-item:not(:disabled)")];
   const at = choices.indexOf(document.activeElement as HTMLButtonElement);
   const next = event.key === "ArrowDown" ? at + 1 : at - 1;
@@ -4937,7 +4947,12 @@ function showCourseTab(exams: boolean) {
   tabExams.classList.toggle("on", exams);
   tabWords.setAttribute("aria-selected", String(!exams));
   tabExams.setAttribute("aria-selected", String(exams));
+  // "give the exam a name and a date" goes right under the boxes it's about. at the bottom of
+  // the page, under every exam note, nobody saw it (Dec 6)
+  (exams ? examForm : wordForm).after(courseStatus);
+  courseStatus.textContent = "";
 }
+showCourseTab(!courseExamsTab.hidden);
 
 tabWords.addEventListener("click", () => showCourseTab(false));
 tabExams.addEventListener("click", () => showCourseTab(true));
@@ -5025,6 +5040,11 @@ function editExam(item: HTMLLIElement, exam: CourseExam) {
   name.focus();
 }
 
+// the red outline from a missing name or date goes once you fill it in
+for (const input of [examNameInput, examDateInput]) {
+  input.addEventListener("input", () => input.classList.remove("needs-this"));
+}
+
 // a note waiting for the exam being added from its menu (New exam…)
 let pendingExamMove: { path: string; atMs: number } | null = null;
 
@@ -5033,7 +5053,11 @@ examForm.addEventListener("submit", async (event) => {
   const name = examNameInput.value.trim();
   const date = examDateInput.value;
   if (!name || !date) {
-    courseStatus.textContent = "Give the exam a name and a date";
+    courseStatus.textContent = !name ? "Give the exam a name" : "Pick the exam's date";
+    // the empty date box shows a grey date that looks filled in, so point right at it
+    const missing = !name ? examNameInput : examDateInput;
+    missing.classList.add("needs-this");
+    missing.focus();
     return;
   }
   // two exams with one name would be one group, and moving notes between them couldn't work
@@ -5125,7 +5149,13 @@ function drawExamGroups(groups: ExamGroup[]) {
         time.className = "exam-note-when";
         // the lecture's day, then how far into it (41:27 isn't a clock time)
         const day = document.createElement("span");
-        day.textContent = new Date(note.recorded_at * 1000).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
+        const recorded = new Date(note.recorded_at * 1000);
+        day.textContent = recorded.toLocaleDateString(undefined, {
+          weekday: "short",
+          month: "short",
+          day: "numeric",
+          ...(recorded.getFullYear() !== new Date().getFullYear() ? { year: "numeric" } : {}),
+        });
         const into = document.createElement("span");
         into.className = "exam-note-into";
         into.textContent = `${formatTime(note.start_ms)} in`;
@@ -5260,14 +5290,22 @@ getCurrentWebview().onDragDropEvent((event) => {
 
 // the same as dropping files on the window, for anyone who doesn't know you can.
 // they go where Save to says
+let picking = false;
 importButton.addEventListener("click", async () => {
   const blocked = whyNotImport();
   if (blocked) {
     statusText.textContent = blocked;
     return;
   }
-  const paths = await invoke<string[]>("pick_recordings");
-  importFiles(paths, recordInto.value || null);
+  // a double click would open a second Open window behind the first
+  if (picking) return;
+  picking = true;
+  try {
+    const paths = await invoke<string[]>("pick_recordings");
+    importFiles(paths, recordInto.value || null);
+  } finally {
+    picking = false;
+  }
 });
 
 // --- dropping a file you already imported: open the one you have, add it again, or skip ---

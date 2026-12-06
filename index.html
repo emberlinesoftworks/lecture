@@ -207,14 +207,14 @@
           </div>
 
           <div id="course-exams" class="course-exams" hidden>
-            <form id="exam-form" class="word-form">
+            <form id="exam-form" class="word-form" novalidate>
               <label>
                 <span>Exam</span>
                 <input id="exam-name" type="text" autocomplete="off" spellcheck="false" placeholder="Exam 4" />
               </label>
               <label>
                 <span>Date</span>
-                <input id="exam-date" type="date" />
+                <input id="exam-date" type="date" required />
               </label>
               <button class="download-button" type="submit">Add</button>
             </form>
