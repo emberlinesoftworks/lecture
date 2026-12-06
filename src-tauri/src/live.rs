@@ -38,7 +38,21 @@ impl LiveTranscriber {
     ) -> Self {
         let finished = Arc::new(AtomicBool::new(false));
         let worker_finished = finished.clone();
-        let worker = thread::spawn(move || run(&model_path, &pending, &worker_finished, on_progress, on_resting));
+        let worker = thread::spawn(move || {
+            let result = run(&model_path, &pending, &worker_finished, on_progress, on_resting);
+            // stopped early (the model wouldn't load, or a piece failed): the recorder keeps adding
+            // audio for the rest of class, about 230 MB an hour. the recording on disk has all of
+            // it and is transcribed from the file after Stop, so this copy is just let go of
+            if result.is_err() {
+                while !worker_finished.load(Ordering::SeqCst) {
+                    if let Ok(mut audio) = pending.lock() {
+                        audio.clear();
+                    }
+                    thread::sleep(Duration::from_millis(500));
+                }
+            }
+            result
+        });
         Self { finished, worker }
     }
 
@@ -194,6 +208,20 @@ fn samples_to_ms(samples: usize) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn audio_doesnt_pile_up_when_the_model_wont_load() {
+        let pending: super::PendingAudio = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let live = super::LiveTranscriber::start("no such model.bin".into(), pending.clone(), |_| {}, |_| {});
+        // class goes on: the recorder keeps adding a second at a time
+        for _ in 0..4 {
+            pending.lock().unwrap().extend(vec![0.0; 16_000]);
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        }
+        assert!(pending.lock().unwrap().len() <= 2 * 16_000);
+        // Stop still comes back (with nothing, so the file gets transcribed instead)
+        assert!(live.finish().is_err());
+    }
+
     use super::*;
 
     #[test]
