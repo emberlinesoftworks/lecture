@@ -74,6 +74,7 @@ const retranscribeButton = document.querySelector<HTMLButtonElement>("#retranscr
 const editListButton = document.querySelector<HTMLButtonElement>("#edit-list")!;
 const recordIntoLabel = document.querySelector<HTMLElement>("#record-into-label")!;
 const recordInto = document.querySelector<HTMLSelectElement>("#record-into")!;
+const importButton = document.querySelector<HTMLButtonElement>("#import")!;
 const coursePage = document.querySelector<HTMLElement>("#course-page")!;
 const courseName = document.querySelector<HTMLElement>("#course-name")!;
 const courseBack = document.querySelector<HTMLButtonElement>("#course-back")!;
@@ -169,6 +170,7 @@ function setRecording(isRecording: boolean) {
   recordButton.setAttribute("aria-pressed", String(isRecording));
   buttonLabel.textContent = isRecording ? "Stop" : "Record";
   markButton.hidden = !isRecording;
+  importButton.hidden = isRecording;
   recordInto.disabled = isRecording;
 
   if (isRecording) {
@@ -5022,6 +5024,18 @@ getCurrentWebview().onDragDropEvent((event) => {
   }
 });
 
+// the same as dropping files on the window, for anyone who doesn't know you can.
+// they go where Save to says
+importButton.addEventListener("click", async () => {
+  const blocked = whyNotImport();
+  if (blocked) {
+    statusText.textContent = blocked;
+    return;
+  }
+  const paths = await invoke<string[]>("pick_recordings");
+  importFiles(paths, recordInto.value || null);
+});
+
 // --- dropping a file you already imported: open the one you have, add it again, or skip ---
 
 type DuplicateChoice = "open" | "again" | "skip";
@@ -5071,6 +5085,7 @@ async function importFiles(paths: string[], folder: string | null) {
   if (paths.length === 0) return;
   importing = true;
   recordButton.disabled = true;
+  importButton.disabled = true;
   retranscribeButton.disabled = true;
   // your pick was used, so Save to goes back to following what you open
   saveToPickedByHand = false;
@@ -5130,6 +5145,7 @@ async function importFiles(paths: string[], folder: string | null) {
 
   importing = false;
   recordButton.disabled = false;
+  importButton.disabled = false;
   retranscribeButton.disabled = false;
   await refreshLectureList();
   // the last one added, or the one you chose to open instead

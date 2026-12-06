@@ -227,6 +227,21 @@ fn progress_reporter(app: &tauri::AppHandle) -> transcriber::ProgressReport {
     })
 }
 
+// the Import a recording button: the mac's own Open window, for one recording or several.
+// a file picker in the window only hands over the bytes, and importing needs the file itself
+#[tauri::command]
+async fn pick_recordings(app: tauri::AppHandle) -> Vec<String> {
+    use tauri_plugin_dialog::DialogExt;
+    let picked = app
+        .dialog()
+        .file()
+        .set_title("Import a recording")
+        .add_filter("Recordings", &["mp4", "mov", "m4a", "mp3", "wav", "flac"])
+        .blocking_pick_files()
+        .unwrap_or_default();
+    picked.into_iter().filter_map(|file| file.into_path().ok()).map(|path| path.display().to_string()).collect()
+}
+
 // a video or audio file you dropped on the window becomes a lecture in the Save to folder.
 // it isn't transcribed here, the window does that next with the usual progress bar
 #[tauri::command]
@@ -911,6 +926,7 @@ fn start(context: tauri::Context<tauri::Wry>, pro_features: Option<tauri::plugin
     }
     builder
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
@@ -953,6 +969,7 @@ fn start(context: tauri::Context<tauri::Wry>, pro_features: Option<tauri::plugin
             course_exam_notes,
             choose_exam,
             import_media,
+            pick_recordings,
             set_full_speed,
             already_imported,
             rename_exam,
