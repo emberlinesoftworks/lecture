@@ -1014,6 +1014,23 @@ body.dragging-lecture * {
   border-color: var(--accent);
 }
 
+/* an item that opens a shorter list, and the way back out of it */
+.menu-item.menu-more {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.menu-item.menu-more::after {
+  content: "›";
+  color: var(--text-faint);
+}
+
+.menu-item.menu-back {
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+
 /* delete and the like, asking "are you sure" before the second click */
 .menu-item.confirming {
   color: var(--accent-hot);

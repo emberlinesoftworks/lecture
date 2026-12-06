@@ -3373,7 +3373,12 @@ document.querySelector(".playback-actions")!.append(lectureMore);
 // an item with `ask` needs a second click (it says the question first), so a slip doesn't
 // delete anything.
 // a heading is just a label over the items after it
-type MenuItem = { label: string; run: () => unknown; ask?: string; disabled?: boolean } | { heading: string };
+// an item with `more` opens a shorter list in its place (with ‹ Back), so a long one like
+// every folder in every course doesn't fill the screen
+type MenuItem =
+  | { label: string; run: () => unknown; ask?: string; disabled?: boolean }
+  | { label: string; more: () => MenuItem[] }
+  | { heading: string };
 
 let openMenuBox: HTMLElement | null = null;
 let menuAnchor: HTMLElement | null = null;
@@ -3396,35 +3401,66 @@ function openMenu(anchor: HTMLElement, items: MenuItem[]) {
   const box = document.createElement("div");
   box.className = "menu";
   box.setAttribute("role", "menu");
-  for (const entry of items) {
-    if ("heading" in entry) {
-      const heading = document.createElement("p");
-      heading.className = "menu-heading";
-      heading.textContent = entry.heading;
-      box.append(heading);
-      continue;
+
+  // the lists you went into, so ‹ Back knows where to go
+  const levels: MenuItem[][] = [];
+  const fill = (list: MenuItem[]) => {
+    box.replaceChildren();
+    if (levels.length > 0) {
+      const back = menuButton("‹ Back");
+      back.classList.add("menu-back");
+      back.addEventListener("click", () => fill(levels.pop()!));
+      box.append(back);
     }
-    const item = document.createElement("button");
-    item.type = "button";
-    item.className = "menu-item";
-    item.setAttribute("role", "menuitem");
-    item.textContent = entry.label;
-    item.disabled = entry.disabled ?? false;
-    item.addEventListener("click", () => {
-      if (entry.ask && !item.classList.contains("confirming")) {
-        item.classList.add("confirming");
-        item.textContent = entry.ask;
-        return;
+    for (const entry of list) {
+      if ("heading" in entry) {
+        const heading = document.createElement("p");
+        heading.className = "menu-heading";
+        heading.textContent = entry.heading;
+        box.append(heading);
+        continue;
       }
-      closeMenu();
-      Promise.resolve()
-        .then(entry.run)
-        .catch((error) => (statusText.textContent = String(error)));
-    });
-    box.append(item);
-  }
+      if ("more" in entry) {
+        const item = menuButton(entry.label);
+        item.classList.add("menu-more");
+        item.addEventListener("click", () => {
+          levels.push(list);
+          fill(entry.more());
+        });
+        box.append(item);
+        continue;
+      }
+      const item = menuButton(entry.label);
+      item.disabled = entry.disabled ?? false;
+      item.addEventListener("click", () => {
+        if (entry.ask && !item.classList.contains("confirming")) {
+          item.classList.add("confirming");
+          item.textContent = entry.ask;
+          return;
+        }
+        closeMenu();
+        Promise.resolve()
+          .then(entry.run)
+          .catch((error) => (statusText.textContent = String(error)));
+      });
+      box.append(item);
+    }
+    // a longer list may not fit where the last one did
+    if (box.isConnected) placeMenuBox(anchor, box);
+    box.querySelector<HTMLButtonElement>(".menu-item:not(:disabled)")?.focus();
+  };
+  fill(items);
   showMenuBox(anchor, box);
   box.querySelector<HTMLButtonElement>(".menu-item:not(:disabled)")?.focus();
+}
+
+function menuButton(label: string) {
+  const item = document.createElement("button");
+  item.type = "button";
+  item.className = "menu-item";
+  item.setAttribute("role", "menuitem");
+  item.textContent = label;
+  return item;
 }
 
 // puts a menu (or the class date box) under its button. it closes like a menu does
@@ -3434,7 +3470,10 @@ function showMenuBox(anchor: HTMLElement, box: HTMLElement) {
   menuAnchor = anchor;
   anchor.setAttribute("aria-expanded", "true");
   anchor.classList.add("menu-open");
+  placeMenuBox(anchor, box);
+}
 
+function placeMenuBox(anchor: HTMLElement, box: HTMLElement) {
   // under the button, lined up with its right edge, or above it if there's no room below
   const at = anchor.getBoundingClientRect();
   const size = box.getBoundingClientRect();
@@ -3478,6 +3517,9 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
     event.preventDefault();
     event.stopPropagation();
+    // left goes back a level, right opens the one you're on
+    if (event.key === "ArrowLeft") openMenuBox.querySelector<HTMLButtonElement>(".menu-back")?.click();
+    else if ((document.activeElement as HTMLElement)?.classList.contains("menu-more")) (document.activeElement as HTMLButtonElement).click();
     return;
   }
   // in the class date box the arrows change the day and month, so they're left alone there
@@ -3682,7 +3724,30 @@ function buildEditableLecture(lecture: LectureSummary) {
     await refreshLectureList();
   };
 
-  // everything you can do to it, in one ⋯ so the name has room
+  // where a lecture can go: the top level first, and a course's folders only once you open it.
+// where it already is has a ✓ and can't be picked
+function moveChoices(lecture: LectureSummary, inside?: Place): MenuItem[] {
+  const here = (path: string | null) => (lecture.folder ?? null) === path;
+  const choice = (label: string, path: string | null): MenuItem => ({
+    label: here(path) ? `✓ ${label}` : label,
+    disabled: here(path),
+    run: () => moveLecture(lecture.path, path),
+  });
+  if (inside) {
+    return [
+      choice(`${inside.name} itself`, inside.path),
+      ...places.filter((place) => place.path.startsWith(`${inside.path}/`)).map((place) => choice(place.name, place.path)),
+    ];
+  }
+  const items: MenuItem[] = [choice("No course or folder", null)];
+  for (const place of places.filter((place) => !place.path.includes("/"))) {
+    const hasFolders = places.some((other) => other.path.startsWith(`${place.path}/`));
+    items.push(hasFolders ? { label: `${place.name}`, more: () => moveChoices(lecture, place) } : choice(place.name, place.path));
+  }
+  return items;
+}
+
+// everything you can do to it, in one ⋯ so the name has room
   const more = moreButton(`More for ${name}`, () => {
     const items: MenuItem[] = [{ label: "Rename", run: rename }, { label: "Class date…", run: () => askClassDate(more, lecture) }];
     if (proNames) {
@@ -3692,14 +3757,7 @@ function buildEditableLecture(lecture: LectureSummary) {
         run: () => (working ? cancelJob("name", lecture.path) : askForSuggestedName(lecture.path)),
       });
     }
-    const elsewhere = places.filter((place) => place.path !== lecture.folder);
-    if (elsewhere.length > 0 || lecture.folder) {
-      items.push({ heading: "Move to" });
-      if (lecture.folder) items.push({ label: "No course or folder", run: () => moveLecture(lecture.path, null) });
-      for (const place of elsewhere) {
-        items.push({ label: placeLabel(place.path), run: () => moveLecture(lecture.path, place.path) });
-      }
-    }
+    if (places.length > 0) items.push({ label: "Move to", more: () => moveChoices(lecture) });
     items.push({ label: "Delete", ask: "Delete? Click again", run: remove });
     return items;
   });

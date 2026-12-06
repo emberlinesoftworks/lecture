@@ -112,14 +112,42 @@ fn record(
     Ok(path)
 }
 
+// the default mic, unless it's headphones: then the Mac's own. AirPods' mic is pointed at
+// your mouth, not the professor, and opening it flips them into call mode, which sounds
+// worse and has its own volume (a video playing got suddenly loud, Dec 6). any other mic
+// you chose, like a USB one, is used as is
+fn microphone() -> Result<cpal::Device, String> {
+    let host = cpal::default_host();
+    let default = host.default_input_device().ok_or("No microphone found")?;
+    let default_name = default.name().unwrap_or_default();
+    let others: Vec<cpal::Device> = host.input_devices().map(|devices| devices.collect()).unwrap_or_default();
+    let names: Vec<String> = others.iter().map(|device| device.name().unwrap_or_default()).collect();
+    match macs_own_instead(&default_name, &names) {
+        Some(index) => Ok(others.into_iter().nth(index).unwrap_or(default)),
+        None => Ok(default),
+    }
+}
+
+// which of the mics to use instead of the default, if the default is headphones and the Mac
+// has its own. by name, so a pair it doesn't know just stays the default, like before
+fn macs_own_instead(default_name: &str, names: &[String]) -> Option<usize> {
+    let lower = default_name.to_lowercase();
+    let headphones = ["airpods", "beats", "buds", "headphone", "headset", "bluetooth", "bose", "wh-1000", "wf-1000", "jabra", "jbl", "skullcandy", "soundcore"];
+    if !headphones.iter().any(|word| lower.contains(word)) {
+        return None;
+    }
+    names.iter().position(|name| {
+        let name = name.to_lowercase();
+        name.contains("macbook") || name.contains("imac") || name.starts_with("built-in")
+    })
+}
+
 fn open_mic(
     path: &PathBuf,
     pending: PendingAudio,
     level: Arc<AtomicU32>,
 ) -> Result<(cpal::Stream, SharedOutput), String> {
-    let device = cpal::default_host()
-        .default_input_device()
-        .ok_or("No microphone found")?;
+    let device = microphone()?;
     let supported_config = device.default_input_config().map_err(|e| e.to_string())?;
     let sample_format = supported_config.sample_format();
     let config: cpal::StreamConfig = supported_config.into();
@@ -240,6 +268,18 @@ impl Downsampler {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn headphones_hand_over_to_the_macs_own_mic() {
+        let names = vec!["AirPods Pro".to_string(), "MacBook Air Microphone".to_string()];
+        assert_eq!(super::macs_own_instead("AirPods Pro", &names), Some(1));
+        assert_eq!(super::macs_own_instead("Galaxy Buds2", &["MacBook Pro Microphone".to_string()]), Some(0));
+        // a USB mic you chose stays, and so does the Mac's own
+        assert_eq!(super::macs_own_instead("Blue Yeti", &names), None);
+        assert_eq!(super::macs_own_instead("MacBook Air Microphone", &names), None);
+        // headphones on a Mac with no mic of its own (a Mac mini): nothing better, so they stay
+        assert_eq!(super::macs_own_instead("AirPods", &["AirPods".to_string()]), None);
+    }
+
     use super::*;
 
     fn count_output(from_rate: u32, input_length: usize) -> usize {
