@@ -1,6 +1,6 @@
 [package]
 name = "lecture"
-version = "0.1.0"
+version = "0.5.0"
 description = "Record, transcribe and study your lectures"
 authors = ["Emberline Softworks"]
 edition = "2024"
