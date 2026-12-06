@@ -321,10 +321,26 @@ fn cancel_transcribing() {
 static FULL_SPEED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 // a whole recording at once (an import, Transcribe again), at a pace that keeps the mac cool
+// whisper is working on a file (an import, Transcribe again, or one recovered from last time).
+// quitting waits until it's let go of the speech model (see quit_carefully)
+static TRANSCRIBING_FILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// clears TRANSCRIBING_FILE however transcribe_file ends: done, cancelled or failed
+struct FileTranscribing;
+impl Drop for FileTranscribing {
+    fn drop(&mut self) {
+        TRANSCRIBING_FILE.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 fn transcribe_file(app: &tauri::AppHandle, model_path: &std::path::Path, wav_path: &std::path::Path) -> Result<Vec<transcriber::Segment>, String> {
     use std::sync::atomic::Ordering::SeqCst;
-    // a Cancel from an earlier one doesn't count for this one
-    STOP_FILE.store(false, SeqCst);
+    TRANSCRIBING_FILE.store(true, SeqCst);
+    let _done = FileTranscribing;
+    // a Cancel from an earlier one doesn't count for this one, unless the app is quitting
+    if !QUITTING.load(SeqCst) {
+        STOP_FILE.store(false, SeqCst);
+    }
     FULL_SPEED.store(models_folder(app).is_ok_and(|folder| models::full_speed(&folder)), SeqCst);
     let report = progress_reporter(app);
     let resting_app = app.clone();
@@ -873,12 +889,40 @@ fn leftover_recordings(app: tauri::AppHandle, state: State<AppState>) -> Result<
         .collect())
 }
 
-fn recording(app: &tauri::AppHandle) -> bool {
-    app.state::<AppState>().recording.lock().unwrap().is_some()
-}
-
-// quitting or closing the window during class asks first. a stray ⌘Q shouldn't end the class
+// quitting takes care. whisper's GPU code checks, as the app exits, that nothing still holds
+// the GPU, and stops the app hard if something does: a ⌘Q mid-class (or mid-import) showed
+// "quit unexpectedly" (Dec 6). so the speech model is always let go of first, and during class
+// you're asked, since a stray ⌘Q shouldn't end it
 static ASKING_TO_QUIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn quit_carefully(app: &tauri::AppHandle) {
+    use std::sync::atomic::Ordering::SeqCst;
+    // already on its way out (saving, or waiting on whisper): another ⌘Q would only cut that short
+    if QUITTING.load(SeqCst) {
+        return;
+    }
+    if recording(app) {
+        // shown a moment later, not in the middle of the menu or window event
+        let later = app.clone();
+        let _ = app.run_on_main_thread(move || ask_before_quitting(&later));
+        return;
+    }
+    QUITTING.store(true, SeqCst);
+    // a file being transcribed is cancelled. it's picked up again the next time Lecture opens
+    STOP_FILE.store(true, SeqCst);
+    let app = app.clone();
+    std::thread::spawn(move || {
+        // whisper checks for Cancel often, so this is quick. after 30 seconds it quits anyway
+        for _ in 0..300 {
+            if !TRANSCRIBING_FILE.load(SeqCst) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        app.exit(0);
+    });
+}
 
 fn ask_before_quitting(app: &tauri::AppHandle) {
     use std::sync::atomic::Ordering::SeqCst;
@@ -898,14 +942,45 @@ fn ask_before_quitting(app: &tauri::AppHandle) {
             if !stop {
                 return;
             }
+            QUITTING.store(true, SeqCst);
             tauri::async_runtime::spawn(async move {
-                // even if saving fails, the sound is on disk and comes back next time
+                // the live transcriber finishes and lets go of whisper here. even if saving
+                // fails, the sound is on disk and comes back next time
                 if let Err(error) = finish_recording(&app).await {
                     eprintln!("stopping before quitting: {error}");
                 }
                 app.exit(0);
             });
         });
+}
+
+// ⌘Q goes through Lecture, not straight to macOS: the standard Quit item ends the app before
+// anything can say "wait, you're recording"
+#[cfg(target_os = "macos")]
+fn use_our_quit(app: &tauri::AppHandle) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem, MenuItemKind};
+    let menu = Menu::default(app)?;
+    if let Some(MenuItemKind::Submenu(app_menu)) = menu.items()?.into_iter().next() {
+        for item in app_menu.items()? {
+            if let MenuItemKind::Predefined(standard) = &item {
+                let text = standard.text()?;
+                if text.starts_with("Quit") {
+                    app_menu.remove(standard)?;
+                    app_menu.append(&MenuItem::with_id(app, "quit", text, true, Some("CmdOrCtrl+Q"))?)?;
+                }
+            }
+        }
+    }
+    app.set_menu(menu)?;
+    Ok(())
+}
+
+fn recording(app: &tauri::AppHandle) -> bool {
+    app.state::<AppState>().recording.lock().unwrap().is_some()
+}
+
+fn busy_with_whisper(app: &tauri::AppHandle) -> bool {
+    recording(app) || TRANSCRIBING_FILE.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 #[tauri::command]
@@ -1028,6 +1103,10 @@ fn start(context: tauri::Context<tauri::Wry>, pro_features: Option<tauri::plugin
         )
         .manage(AppState::default())
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            if let Err(error) = use_our_quit(app.handle()) {
+                eprintln!("couldn't set up the Quit item: {error}");
+            }
             // works even when Lecture isn't the front window
             if let Err(error) = app.global_shortcut().register(mark_shortcut()) {
                 eprintln!("couldn't register the mark shortcut: {error}");
@@ -1087,23 +1166,28 @@ fn start(context: tauri::Context<tauri::Wry>, pro_features: Option<tauri::plugin
             download_model,
             use_model
         ])
+        .on_menu_event(|app, event| {
+            if event.id() == "quit" {
+                quit_carefully(app);
+            }
+        })
         .on_window_event(|window, event| {
-            // the red button during class
+            // the red button (closing the window quits) during class or a transcription
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if recording(window.app_handle()) {
+                if busy_with_whisper(window.app_handle()) && !QUITTING.load(std::sync::atomic::Ordering::SeqCst) {
                     api.prevent_close();
-                    ask_before_quitting(window.app_handle());
+                    quit_carefully(window.app_handle());
                 }
             }
         })
         .build(context)
         .expect("error while running tauri application")
         .run(|app, event| {
-            // ⌘Q (or Quit from the menu) during class
+            // anything else that asks to quit while whisper is busy
             if let tauri::RunEvent::ExitRequested { api, .. } = event {
-                if recording(app) {
+                if busy_with_whisper(app) && !QUITTING.load(std::sync::atomic::Ordering::SeqCst) {
                     api.prevent_exit();
-                    ask_before_quitting(app);
+                    quit_carefully(app);
                 }
             }
         });
