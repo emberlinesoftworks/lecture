@@ -48,7 +48,9 @@ type LectureSummary = {
   path: string;
   title: string | null;
   folder: string | null;
+  // when the class was: a class date you set, or when it was recorded or added
   recorded_at: number;
+  class_date_set: boolean;
   duration_ms: number;
   preview: string;
   mark_count: number;
@@ -161,6 +163,11 @@ function formatDate(unixSeconds: number) {
     hour: "numeric",
     minute: "2-digit",
   });
+}
+
+// when its class was: the class date you set, or when it was recorded or added
+function whenWasClass(path: string) {
+  return allLectures.find((lecture) => lecture.path === path)?.recorded_at ?? recordedAtFromPath(path);
 }
 
 // the lecture-123 part of the path is the start time
@@ -407,7 +414,7 @@ function showTranscript(audioPath: string, transcript: Transcript) {
   }
 
   showLectureName(transcript.title);
-  lectureWhen.textContent = formatDate(recordedAtFromPath(audioPath));
+  lectureWhen.textContent = formatDate(whenWasClass(audioPath));
   player.src = convertFileSrc(audioPath);
   scrubber.value = "0";
   updateScrubFill();
@@ -3352,11 +3359,14 @@ function showLectureActions() {
 }
 
 // the buttons stay where they are (hidden), the menu just presses them
-const lectureMore = moreButton("More for this lecture", () =>
-  lectureActionButtons
+const lectureMore = moreButton("More for this lecture", () => {
+  const items: MenuItem[] = lectureActionButtons
     .filter((button) => !button.hidden && !button.classList.contains("out"))
-    .map((button) => ({ label: button.textContent ?? "", disabled: button.disabled, run: () => button.click() })),
-);
+    .map((button) => ({ label: button.textContent ?? "", disabled: button.disabled, run: () => button.click() }));
+  const lecture = allLectures.find((other) => other.path === currentPath);
+  if (lecture) items.push({ label: "Class date…", run: () => askClassDate(lectureMore, lecture) });
+  return items;
+});
 document.querySelector(".playback-actions")!.append(lectureMore);
 
 // --- a small menu under a ⋯ button, for things you don't need all the time ---
@@ -3413,6 +3423,12 @@ function openMenu(anchor: HTMLElement, items: MenuItem[]) {
     });
     box.append(item);
   }
+  showMenuBox(anchor, box);
+  box.querySelector<HTMLButtonElement>(".menu-item:not(:disabled)")?.focus();
+}
+
+// puts a menu (or the class date box) under its button. it closes like a menu does
+function showMenuBox(anchor: HTMLElement, box: HTMLElement) {
   document.body.append(box);
   openMenuBox = box;
   menuAnchor = anchor;
@@ -3426,7 +3442,6 @@ function openMenu(anchor: HTMLElement, items: MenuItem[]) {
   const below = at.bottom + 4 + size.height < window.innerHeight - 8;
   box.style.left = `${left}px`;
   box.style.top = `${below ? at.bottom + 4 : Math.max(8, at.top - 4 - size.height)}px`;
-  box.querySelector<HTMLButtonElement>(".menu-item:not(:disabled)")?.focus();
 }
 
 // a click anywhere else, Escape, scrolling or leaving the window closes it
@@ -3443,7 +3458,12 @@ document.addEventListener(
 document.addEventListener("scroll", (event) => {
   if (openMenuBox && !openMenuBox.contains(event.target as Node)) closeMenu();
 }, true);
-window.addEventListener("blur", closeMenu);
+// the Mac's calendar for a date box can take focus from the window, so a box you're typing
+// in stays open
+window.addEventListener("blur", () => {
+  if (openMenuBox?.querySelector("input")) return;
+  closeMenu();
+});
 window.addEventListener("resize", closeMenu);
 document.addEventListener("keydown", (event) => {
   if (!openMenuBox) return;
@@ -3460,6 +3480,11 @@ document.addEventListener("keydown", (event) => {
     event.stopPropagation();
     return;
   }
+  // in the class date box the arrows change the day and month, so they're left alone there
+  if ((event.target as HTMLElement).closest("input")) {
+    event.stopPropagation();
+    return;
+  }
   if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
   event.preventDefault();
   event.stopPropagation();
@@ -3468,6 +3493,93 @@ document.addEventListener("keydown", (event) => {
   const next = event.key === "ArrowDown" ? at + 1 : at - 1;
   choices[(next + choices.length) % choices.length]?.focus();
 }, true);
+
+// --- class date: when a lecture's class actually was. an import is dated the day you add it,
+// so a video of an October class would sort under December's exam without this ---
+
+function dayString(unixSeconds: number) {
+  const when = new Date(unixSeconds * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${when.getFullYear()}-${pad(when.getMonth() + 1)}-${pad(when.getDate())}`;
+}
+
+function askClassDate(anchor: HTMLElement, lecture: LectureSummary) {
+  // its transcript is where the date is kept, and it isn't there yet
+  if (busyLectures.has(lecture.path)) {
+    statusText.textContent = "It's still transcribing. Set its class date when it's done";
+    return;
+  }
+  closeMenu();
+  const box = document.createElement("form");
+  box.className = "menu class-date";
+  box.noValidate = true;
+  const label = document.createElement("label");
+  label.className = "menu-heading";
+  label.textContent = "When was this class?";
+  const input = document.createElement("input");
+  input.type = "date";
+  input.value = dayString(lecture.recorded_at);
+  input.max = todayString();
+  label.append(input);
+  const save = document.createElement("button");
+  save.type = "submit";
+  save.className = "menu-item";
+  save.textContent = "Save";
+  box.append(label, save);
+
+  const done = async () => {
+    await refreshLectureList();
+    if (currentPath === lecture.path) {
+      lectureWhen.textContent = formatDate(whenWasClass(lecture.path));
+      loadExamNotes(lecture.path);
+    }
+    if (openCourseName && !coursePage.hidden) reloadCourse();
+  };
+
+  // back to the day it was recorded or added
+  if (lecture.class_date_set) {
+    const reset = document.createElement("button");
+    reset.type = "button";
+    reset.className = "menu-item";
+    reset.textContent = "Use the day it was added";
+    reset.addEventListener("click", async () => {
+      closeMenu();
+      try {
+        await invoke("set_class_date", { path: lecture.path, at: null });
+        await done();
+      } catch (error) {
+        statusText.textContent = String(error);
+      }
+    });
+    box.append(reset);
+  }
+
+  box.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!input.value) {
+      input.focus();
+      return;
+    }
+    const [year, month, day] = input.value.split("-").map(Number);
+    // same time of day as before, just on the class's day
+    const before = new Date(lecture.recorded_at * 1000);
+    const at = new Date(year, month - 1, day, before.getHours(), before.getMinutes());
+    if (input.value > todayString()) {
+      label.firstChild!.textContent = "That's in the future";
+      return;
+    }
+    closeMenu();
+    try {
+      await invoke("set_class_date", { path: lecture.path, at: Math.floor(at.getTime() / 1000) });
+      await done();
+    } catch (error) {
+      statusText.textContent = String(error);
+    }
+  });
+
+  showMenuBox(anchor, box);
+  input.focus();
+}
 
 function moreButton(label: string, items: () => MenuItem[]) {
   const button = iconButton(icons.more, label);
@@ -3572,7 +3684,7 @@ function buildEditableLecture(lecture: LectureSummary) {
 
   // everything you can do to it, in one ⋯ so the name has room
   const more = moreButton(`More for ${name}`, () => {
-    const items: MenuItem[] = [{ label: "Rename", run: rename }];
+    const items: MenuItem[] = [{ label: "Rename", run: rename }, { label: "Class date…", run: () => askClassDate(more, lecture) }];
     if (proNames) {
       const working = namingNow.has(lecture.path);
       items.push({

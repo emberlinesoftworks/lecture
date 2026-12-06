@@ -451,7 +451,8 @@ pub fn course_notes(folder: &std::path::Path, course: &Course, today: &str, minu
 
     for wav in wavs {
         let Ok(transcript) = crate::lectures::load_transcript(&wav) else { continue };
-        let recorded_at = crate::lectures::recorded_at(&wav);
+        // the class date if you set one, so an October lecture added in December sorts as October
+        let recorded_at = crate::lectures::class_time(&wav, &transcript);
         let file = wav.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         let lecture_day = day_of(recorded_at, minutes_behind_utc);
         for sorted in sorted_notes(&transcript.lines, &file, &lecture_day, course) {

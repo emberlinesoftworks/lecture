@@ -325,6 +325,7 @@ mod tests {
                 title: Some("whatever you renamed it to".into()),
                 folder: None,
                 recorded_at: 0,
+                class_date_set: false,
                 duration_ms: length_ms,
                 preview: String::new(),
                 mark_count: 0,

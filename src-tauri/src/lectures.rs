@@ -12,6 +12,11 @@ pub struct Transcript {
     // a name you gave it in the sidebar. none means it shows the date it was recorded
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    // when the class actually was (unix seconds), if you set it. an import is dated the day
+    // you add it, so a video of an October class would otherwise count as December. the file
+    // name keeps the time it was added, since everything saved with a lecture is named after it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class_date: Option<u64>,
     pub lines: Vec<Segment>,
     pub marks: Vec<MarkedRange>,
 }
@@ -23,7 +28,10 @@ pub struct LectureSummary {
     pub title: Option<String>,
     // the course or folder it's in ("Math 172/Homework"), none if it's loose
     pub folder: Option<String>,
+    // when the class was: a date you set, or when it was recorded or added
     pub recorded_at: u64,
+    // you set the class date yourself (so it can be put back)
+    pub class_date_set: bool,
     pub duration_ms: i64,
     pub preview: String,
     pub mark_count: usize,
@@ -48,7 +56,12 @@ pub fn load_transcript(wav_path: &Path) -> Result<Transcript, String> {
         return Ok(transcript);
     }
     let lines: Vec<Segment> = serde_json::from_str(&json).map_err(|e| format!("couldn't read transcript: {e}"))?;
-    Ok(Transcript { title: None, lines, marks: Vec::new() })
+    Ok(Transcript { title: None, class_date: None, lines, marks: Vec::new() })
+}
+
+// when the class was: the date you set, or the time it was recorded (or added)
+pub fn class_time(wav_path: &Path, transcript: &Transcript) -> u64 {
+    transcript.class_date.unwrap_or_else(|| recorded_at(wav_path))
 }
 
 // moves a lecture and everything saved with it (transcript, marks, exports) to the Trash,
@@ -452,7 +465,9 @@ pub fn list_lectures(folder: &Path) -> Vec<LectureSummary> {
                 path: wav_path.display().to_string(),
                 title: transcript.title.clone(),
                 folder: place_of(folder, &wav_path),
-                recorded_at: recorded_at(&wav_path),
+                // shown and sorted by when the class was. the file's own time is in its path
+                recorded_at: class_time(&wav_path, &transcript),
+                class_date_set: transcript.class_date.is_some(),
                 duration_ms: audio_length_ms(&wav_path)
                     .unwrap_or_else(|| transcript.lines.last().map(|line| line.end_ms).unwrap_or(0)),
                 preview: transcript.lines.iter().find(|line| !line.hidden).map(|line| line.text.clone()).unwrap_or_default(),
@@ -636,7 +651,7 @@ mod tests {
     fn save_lecture(folder: &Path, seconds: u64) -> PathBuf {
         let wav = folder.join(format!("lecture-{seconds}.wav"));
         fs::write(&wav, b"").unwrap();
-        let transcript = Transcript { title: None, lines: vec![line(0, "Hello.")], marks: Vec::new() };
+        let transcript = Transcript { title: None, class_date: None, lines: vec![line(0, "Hello.")], marks: Vec::new() };
         fs::write(wav.with_extension("json"), serde_json::to_string(&transcript).unwrap()).unwrap();
         fs::write(wav.with_extension("marks.json"), "[]").unwrap();
         wav
@@ -750,7 +765,7 @@ mod tests {
         let folder = root.join("Math");
         let wav = folder.join("lecture-100.wav");
         fs::write(&wav, b"").unwrap();
-        let transcript = Transcript { title: None, lines: vec![line(0, "The Gordon series.")], marks: Vec::new() };
+        let transcript = Transcript { title: None, class_date: None, lines: vec![line(0, "The Gordon series.")], marks: Vec::new() };
         fs::write(wav.with_extension("json"), serde_json::to_string(&transcript).unwrap()).unwrap();
 
         let course = Course { words: vec![CourseWord { word: "Maclaurin".into(), heard_as: vec!["Gordon".into()] }], ..Default::default() };
@@ -869,11 +884,36 @@ mod tests {
 
         let transcript = Transcript {
             title: None,
+            class_date: None,
             lines: vec![line(0, "Today we talk about Coulomb's law."), line(3000, "Here it is."), line(6000, "F equals k q1 q2 over r squared.")],
             marks: vec![MarkedRange { first_line: 1, last_line: 2, mark_ms: 9000 }],
         };
         fs::write(wav.with_extension("json"), serde_json::to_string(&transcript).unwrap()).unwrap();
         folder
+    }
+
+    #[test]
+    fn a_class_date_is_what_shows_and_sorts() {
+        let folder = folder_with_lecture("class-date");
+        // a second lecture recorded later, and the first one's class set back a month
+        let later = folder.join("lecture-1700100000.wav");
+        fs::write(&later, b"").unwrap();
+        fs::copy(folder.join("lecture-1700000000.json"), later.with_extension("json")).unwrap();
+        let first = folder.join("lecture-1700000000.wav");
+        let mut transcript = load_transcript(&first).unwrap();
+        transcript.class_date = Some(1_697_400_000);
+        fs::write(first.with_extension("json"), serde_json::to_string(&transcript).unwrap()).unwrap();
+
+        let lectures = list_lectures(&folder);
+        assert_eq!(lectures[0].path, later.display().to_string());
+        assert_eq!(lectures[1].recorded_at, 1_697_400_000);
+        assert!(lectures[1].class_date_set);
+        assert!(!lectures[0].class_date_set);
+        // the file keeps its own time, since its notes and cards are named after it
+        assert_eq!(recorded_at(Path::new(&lectures[1].path)), 1_700_000_000);
+        // and an old transcript without one still reads
+        assert_eq!(load_transcript(&later).unwrap().class_date, None);
+        fs::remove_dir_all(&folder).ok();
     }
 
     #[test]
@@ -894,6 +934,7 @@ mod tests {
         fs::write(&wav, b"").unwrap();
         let transcript = Transcript {
             title: None,
+            class_date: None,
             lines: vec![line(0, "Did you see the game last night?"), line(2000, "Okay, the Maclaurin series.")],
             marks: Vec::new(),
         };

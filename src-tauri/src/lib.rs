@@ -66,7 +66,7 @@ fn make_transcript(
     marks: &[u64],
 ) -> Transcript {
     courses::fix_words(&words_for(wav_path), &mut lines);
-    Transcript { title, marks: marks::marked_ranges(&lines, marks), lines }
+    Transcript { title, class_date: None, marks: marks::marked_ranges(&lines, marks), lines }
 }
 
 // the words to fix in a lecture: its course's own, plus the built in ones for the course's subject
@@ -256,7 +256,11 @@ async fn import_media(app: tauri::AppHandle, state: State<'_, AppState>, source:
     let destination = lecture_subfolder(&app, folder.as_deref())?;
     std::fs::create_dir_all(&destination).map_err(|e| e.to_string())?;
     // every lecture's time, everywhere, since the time is the file name
-    let taken = lectures::list_lectures(&lecture_folder(&app)?).iter().map(|lecture| lecture.recorded_at).collect();
+    // the times in the file names, not the class dates shown (a class date can match another file's time)
+    let taken = lectures::list_lectures(&lecture_folder(&app)?)
+        .iter()
+        .map(|lecture| lectures::recorded_at(std::path::Path::new(&lecture.path)))
+        .collect();
     let title = source.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
 
     let (path, length_ms) = tauri::async_runtime::spawn_blocking(move || importer::import_into(&source, &destination, &taken))
@@ -380,8 +384,10 @@ async fn retranscribe(app: tauri::AppHandle, path: String) -> Result<Transcript,
         .and_then(|json| serde_json::from_str(&json).ok())
         .unwrap_or_default();
 
-    // keep the name you gave it
-    let title = lectures::load_transcript(&wav_path).ok().and_then(|old| old.title);
+    // keep the name you gave it, and the class date you set
+    let old = lectures::load_transcript(&wav_path).ok();
+    let title = old.as_ref().and_then(|old| old.title.clone());
+    let class_date = old.and_then(|old| old.class_date);
 
     // nothing on disk changes until whisper is done, so Cancel (or an error) leaves the
     // lecture exactly how it was, its old .before.json included
@@ -395,7 +401,8 @@ async fn retranscribe(app: tauri::AppHandle, path: String) -> Result<Transcript,
     let _ = app.emit("file-transcribing", false);
     let lines = lines.map_err(|e| e.to_string())??;
 
-    let transcript = make_transcript(&wav_path, title, lines, &marks);
+    let mut transcript = make_transcript(&wav_path, title, lines, &marks);
+    transcript.class_date = class_date;
     let transcript_path = wav_path.with_extension("json");
     if transcript_path.exists() {
         std::fs::copy(&transcript_path, wav_path.with_extension("before.json")).map_err(|e| e.to_string())?;
@@ -718,7 +725,7 @@ fn exam_notes(app: tauri::AppHandle, path: String, minutes_behind_utc: i64) -> R
     let transcript = lectures::load_transcript(&wav_path)?;
     let course = lectures::course_for(&wav_path).map(|folder| courses::load_course(&folder)).unwrap_or_default();
     let file = wav_path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-    let day = emphasis::day_of(lectures::recorded_at(&wav_path), minutes_behind_utc);
+    let day = emphasis::day_of(lectures::class_time(&wav_path, &transcript), minutes_behind_utc);
     Ok(emphasis::sorted_notes(&transcript.lines, &file, &day, &course))
 }
 
@@ -817,6 +824,16 @@ fn keep_fix(app: tauri::AppHandle, path: String, line: usize, fix: usize) -> Res
     courses::keep_fix(segment, fix)?;
     save_transcript(&wav_path, &transcript)?;
     Ok(transcript)
+}
+
+// when the class actually was, for a lecture added after the fact. none goes back to the
+// time it was recorded or added. the file keeps its name: notes and flashcards go by it
+#[tauri::command]
+fn set_class_date(app: tauri::AppHandle, path: String, at: Option<u64>) -> Result<(), String> {
+    let wav_path = lecture_file(&app, &path)?;
+    let mut transcript = lectures::load_transcript(&wav_path)?;
+    transcript.class_date = at;
+    save_transcript(&wav_path, &transcript)
 }
 
 #[tauri::command]
@@ -970,6 +987,7 @@ fn start(context: tauri::Context<tauri::Wry>, pro_features: Option<tauri::plugin
             choose_exam,
             import_media,
             pick_recordings,
+            set_class_date,
             set_full_speed,
             already_imported,
             rename_exam,

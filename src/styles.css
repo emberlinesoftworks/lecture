@@ -973,6 +973,29 @@ body.dragging-lecture * {
   background: var(--bg-elevated-2);
 }
 
+/* the class date box: when the class actually was */
+.class-date label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 6px 10px 6px;
+}
+
+.class-date input {
+  padding: 6px 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--bg-elevated-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+
+.class-date input:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+}
+
 /* delete and the like, asking "are you sure" before the second click */
 .menu-item.confirming {
   color: var(--accent-hot);
