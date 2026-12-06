@@ -88,13 +88,13 @@ fn lecture_folder(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 }
 
 // only touch files in the Lecture folder, whatever path the window sends
-// (lectures can be up to two folders down, like Lecture/Math 172/Homework/lecture-123.wav)
+// (lectures can be up to three folders down, like Lecture/Math 172/Unit 6/6.1/lecture-123.wav)
 fn lecture_file(app: &tauri::AppHandle, path: &str) -> Result<PathBuf, String> {
     let folder = lecture_folder(app)?;
     let path = PathBuf::from(path);
     let sneaky = path.components().any(|part| matches!(part, std::path::Component::ParentDir));
     let depth = path.strip_prefix(&folder).map(|inside| inside.components().count()).unwrap_or(0);
-    if sneaky || !(1..=3).contains(&depth) {
+    if sneaky || !(1..=lectures::MOST_FOLDERS + 1).contains(&depth) {
         return Err("That file isn't in the Lecture folder".into());
     }
     // only a lecture's own recording (lecture-<time>.wav), like Pro's check. anything else in

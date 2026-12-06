@@ -3088,8 +3088,9 @@ async function drawDecks() {
   const groups = new Map<string, DeckGroup>();
   for (const place of places.filter((place) => !place.path.includes("/"))) {
     const folders = new Map<string, { name: string; decks: HTMLElement[] }>([["", { name: "", decks: [] }]]);
+    // a section shows as "Unit 6 › 6.1", so two units' 6.1s can't be mixed up
     for (const inner of places.filter((other) => other.path.startsWith(`${place.path}/`))) {
-      folders.set(inner.path, { name: inner.name, decks: [] });
+      folders.set(inner.path, { name: placeLabel(inner.path.slice(place.path.length + 1)), decks: [] });
     }
     groups.set(place.path, { name: place.name, folders });
   }
@@ -3317,6 +3318,36 @@ function saveClosedFolders() {
 // "Math 172 › Homework" for menus
 function placeLabel(path: string) {
   return path.split("/").join(" › ");
+}
+
+// courses and folders go three deep at most: a course, its units, their sections (same as rust)
+const MOST_FOLDERS = 3;
+const TOO_DEEP = "Folders go three deep at most, like Math 172 › Unit 6 › 6.1";
+
+function parentOf(path: string): string | null {
+  const cut = path.lastIndexOf("/");
+  return cut < 0 ? null : path.slice(0, cut);
+}
+
+function depthOf(path: string) {
+  return path.split("/").length;
+}
+
+// the courses and folders right inside this one, not the ones inside those (null is the top)
+function foldersIn(path: string | null): Place[] {
+  return places.filter((place) => parentOf(place.path) === path);
+}
+
+// how many levels of folders are inside it: 0 for none, 1 for Unit 6 with 6.1 in it
+function levelsInside(path: string) {
+  const below = places.filter((place) => place.path.startsWith(`${path}/`)).map((place) => depthOf(place.path));
+  return below.length === 0 ? 0 : Math.max(...below) - depthOf(path);
+}
+
+// whether a lecture's file is in this course or folder, or in a folder inside it
+function lectureIsIn(lecturePath: string, place: string) {
+  const at = placeOfLecture(lecturePath);
+  return at === place || (at?.startsWith(`${place}/`) ?? false);
 }
 
 // what a lecture is called until you name it (Lecture Pro can suggest one, see suggested names)
@@ -3743,7 +3774,8 @@ function buildEditableLecture(lecture: LectureSummary) {
     await refreshLectureList();
   };
 
-  // where a lecture can go: the top level first, and a course's folders only once you open it.
+  // where a lecture can go: one level at a time, so a course with lots of units doesn't fill the
+// menu. a course or folder with folders in it opens its own list ("Unit 6 itself", 6.1, 6.2...).
 // where it already is has a ✓ and can't be picked
 function moveChoices(lecture: LectureSummary, inside?: Place): MenuItem[] {
   const here = (path: string | null) => (lecture.folder ?? null) === path;
@@ -3752,16 +3784,10 @@ function moveChoices(lecture: LectureSummary, inside?: Place): MenuItem[] {
     disabled: here(path),
     run: () => moveLecture(lecture.path, path),
   });
-  if (inside) {
-    return [
-      choice(`${inside.name} itself`, inside.path),
-      ...places.filter((place) => place.path.startsWith(`${inside.path}/`)).map((place) => choice(place.name, place.path)),
-    ];
-  }
-  const items: MenuItem[] = [choice("No course or folder", null)];
-  for (const place of places.filter((place) => !place.path.includes("/"))) {
-    const hasFolders = places.some((other) => other.path.startsWith(`${place.path}/`));
-    items.push(hasFolders ? { label: `${place.name}`, more: () => moveChoices(lecture, place) } : choice(place.name, place.path));
+  const items: MenuItem[] = [inside ? choice(`${inside.name} itself`, inside.path) : choice("No course or folder", null)];
+  for (const place of foldersIn(inside?.path ?? null)) {
+    const hasFolders = foldersIn(place.path).length > 0;
+    items.push(hasFolders ? { label: place.name, more: () => moveChoices(lecture, place) } : choice(place.name, place.path));
   }
   return items;
 }
@@ -3798,9 +3824,9 @@ function moveChoices(lecture: LectureSummary, inside?: Place): MenuItem[] {
   return item;
 }
 
-// a course or folder, with the folders inside it (if it's at the top) and its lectures
+// a course or folder, with the folders right inside it (each with its own) and its lectures
 function buildPlace(place: Place, lectures: LectureSummary[]) {
-  const inside = places.filter((other) => other.path.startsWith(`${place.path}/`));
+  const inside = foldersIn(place.path);
   const own = lectures.filter((lecture) => lecture.folder === place.path);
   const total = own.length + lectures.filter((lecture) => lecture.folder?.startsWith(`${place.path}/`)).length;
 
@@ -3858,7 +3884,7 @@ function buildPlace(place: Place, lectures: LectureSummary[]) {
   }
 
   if (editing) {
-    // a folder inside, only from the top level (one level deep)
+    // a folder inside, as long as it stays three deep
     const addFolder = () => {
       closedFolders.delete(place.path);
       list.hidden = false;
@@ -3893,7 +3919,9 @@ function buildPlace(place: Place, lectures: LectureSummary[]) {
         const renamed = await invoke<string>("rename_place", { path: place.path, newName });
         renamePlaceInMemory(place.path, renamed);
         // the open lecture's path has the name in it
-        if (currentPath.includes(`/${place.path}/`)) await openLecture(currentPath.replace(`/${place.path}/`, `/${renamed}/`));
+        if (currentPath && lectureIsIn(currentPath, place.path)) {
+          await openLecture(currentPath.replace(`/${place.path}/`, `/${renamed}/`));
+        }
       });
     };
 
@@ -3906,7 +3934,8 @@ function buildPlace(place: Place, lectures: LectureSummary[]) {
       await invoke("delete_place", { path: place.path });
       closedFolders.delete(place.path);
       saveClosedFolders();
-      if (currentPath.includes(`/${place.path}/`)) forgetOpenLecture();
+      // its lectures moved up a level, so the open one's path changed
+      if (currentPath && lectureIsIn(currentPath, place.path)) forgetOpenLecture();
       await refreshLectureList();
     };
 
@@ -3916,7 +3945,7 @@ function buildPlace(place: Place, lectures: LectureSummary[]) {
         const items: MenuItem[] = [];
         if (place.course) items.push({ label: "Word fixes and exams", run: () => openCourse(place.path) });
         items.push({ label: "Rename", run: rename });
-        if (atTheTop) items.push({ label: "New folder inside", run: addFolder });
+        if (depthOf(place.path) < MOST_FOLDERS) items.push({ label: "New folder inside", run: addFolder });
         if (place.course) items.push({ label: "Make it a folder", ask: "Make it a folder? Click again", run: makeFolder });
         if (!place.course && atTheTop) items.push({ label: "Make it a course", run: makeCourse });
         items.push({ label: "Remove", ask: total > 0 ? "Remove? Lectures stay. Click again" : "Remove? Click again", run: remove });
@@ -3937,7 +3966,7 @@ function buildPlace(place: Place, lectures: LectureSummary[]) {
 // renamed, moved or removed yet: the transcript is saved next to the sound when it's done,
 // and the sound would have moved out from under it
 function whyPlaceIsBusy(place: string) {
-  const inside = (path: string) => path.includes(`/${place}/`);
+  const inside = (path: string) => lectureIsIn(path, place);
   if (recordButton.classList.contains("recording") && (recordInto.value === place || recordInto.value.startsWith(`${place}/`))) {
     return "It's recording into this one. Stop recording first";
   }
@@ -4221,7 +4250,7 @@ type FolderDrag = {
   offsetY: number;
   pointerId: number;
   ghost?: HTMLElement;
-  // where it would go: a top level course or folder, "" for the top, null for nowhere
+  // where it would go: a course or folder, "" for the top, null for nowhere
   into: string | null;
   // why it can't go into the course or folder it's over, shown on the ghost and after the drop
   refused: string | null;
@@ -4246,27 +4275,35 @@ function startFolderPress(event: PointerEvent, header: HTMLElement, place: Place
   };
 }
 
-// courses stay at the top, and folders only go one level deep, so a folder with folders in it
-// can't go into anything. same rules as move_place in rust, said before you let go
-function whyItStaysAtTheTop(place: Place): string | null {
+// courses stay at the top, and folders go three deep at most, counting the ones inside the one
+// being moved. same rules as move_place in rust, said before you let go
+function whyItCantGoIn(place: Place, into: string): string | null {
   if (place.course) return `${place.name} is a course, so it stays at the top`;
-  const inside = places.filter((other) => other.path.startsWith(`${place.path}/`)).map((other) => other.name);
-  if (inside.length === 0) return null;
-  const which = inside.length <= 3 ? joinNames(inside) : `${inside.slice(0, 2).join(", ")} and the others`;
-  return `${place.name} has folders inside it, so it stays at the top. Drag ${which} in one at a time instead`;
+  if (depthOf(into) + 1 + levelsInside(place.path) <= MOST_FOLDERS) return null;
+  return levelsInside(place.path) > 0 ? `${place.name} has folders inside it, so it can't go that deep. ${TOO_DEEP}` : TOO_DEEP;
 }
 
-// a top level course or folder under the mouse that it can go into, or the top itself
-function folderTarget(current: FolderDrag, x: number, y: number): string | null {
+// the course or folder under the mouse that it can go into, or the top itself ("").
+// over a section it can't go into, the unit or course around it is tried next, so dragging a
+// unit across a course's sections still lands in the course. refused says why when nothing fits
+function folderTarget(current: FolderDrag, x: number, y: number): { into: string | null; refused: string | null } {
   const under = document.elementFromPoint(x, y) as HTMLElement | null;
-  if (!under || !under.closest("#sidebar-scroll, .sidebar-scroll, #lecture-list")) return null;
-  const place = under.closest<HTMLElement>(".folder")?.dataset.folder;
-  const parent = current.place.path.includes("/") ? current.place.path.split("/")[0] : "";
-  if (!place) return parent ? "" : null;
-  const top = place.split("/")[0];
-  // its own spot, or inside itself
-  if (top === current.place.path || top === parent) return null;
-  return top;
+  if (!under || !under.closest("#sidebar-scroll, .sidebar-scroll, #lecture-list")) return { into: null, refused: null };
+  const own = current.place.path;
+  const parent = parentOf(own) ?? "";
+  let folder = under.closest<HTMLElement>(".folder");
+  if (!folder) return { into: parent ? "" : null, refused: null };
+  let refused: string | null = null;
+  while (folder) {
+    const path = folder.dataset.folder ?? "";
+    // its own spot, inside itself, or where it already is
+    if (path === own || path.startsWith(`${own}/`) || path === parent) return { into: null, refused };
+    const why = whyItCantGoIn(current.place, path);
+    if (!why) return { into: path, refused: null };
+    refused ??= why;
+    folder = folder.parentElement?.closest<HTMLElement>(".folder") ?? null;
+  }
+  return { into: null, refused };
 }
 
 function showFolderTarget(into: string | null) {
@@ -4294,10 +4331,10 @@ document.addEventListener("pointermove", (event) => {
   // just under the pointer, so the course it's over (and its highlight) stays in view
   current.ghost.style.transform = `translate(${event.clientX - current.offsetX + 12}px, ${event.clientY + 14}px)`;
   current.ghost.style.pointerEvents = "none";
-  const target = folderTarget(current, event.clientX, event.clientY);
   // over a course or folder it can't go into: nothing lights up, and the ghost says why
-  current.refused = target ? whyItStaysAtTheTop(current.place) : null;
-  current.into = current.refused ? null : target;
+  const target = folderTarget(current, event.clientX, event.clientY);
+  current.refused = target.refused;
+  current.into = target.into;
   showFolderTarget(current.into);
   showWhyNot(current.ghost, current.refused);
 });
@@ -4341,9 +4378,10 @@ async function endFolderDrag(drop: boolean) {
     const moved = await invoke<string>("move_place", { path: current.place.path, into });
     // it keeps being open or closed, and its course opens to show where it went
     renamePlaceInMemory(current.place.path, moved);
-    if (into) closedFolders.delete(into);
+    // the course and unit around it open too, so you can see where it went
+    for (let open = into; open; open = parentOf(open)) closedFolders.delete(open);
     saveClosedFolders();
-    statusText.textContent = `Moved ${current.place.name} ${into ? `into ${into}` : "to the top"}`;
+    statusText.textContent = `Moved ${current.place.name} ${into ? `into ${placeLabel(into)}` : "to the top"}`;
   } catch (error) {
     statusText.textContent = String(error);
   }

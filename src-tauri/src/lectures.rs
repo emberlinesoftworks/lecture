@@ -225,11 +225,7 @@ fn saved_with(wav_path: &Path) -> Vec<PathBuf> {
 // .original.json, so nothing whisper heard is ever lost
 pub fn fix_words_in_folder(folder: &Path, course: &crate::courses::Course) -> Result<usize, String> {
     let mut changed = 0;
-    let mut wavs = recordings_in(folder);
-    for inner in subfolders(folder) {
-        wavs.extend(recordings_in(&folder.join(inner)));
-    }
-    for wav_path in wavs {
+    for wav_path in recordings_in_and_below(folder) {
         let Ok(transcript) = load_transcript(&wav_path) else { continue };
         if fix_lecture(&wav_path, transcript, course)?.1 {
             changed += 1;
@@ -294,7 +290,8 @@ pub fn move_lecture(wav_path: &Path, to_folder: &Path) -> Result<PathBuf, String
 // --- courses and folders ---
 // both are real folders inside Documents/Lecture, so Finder shows the same thing the app does.
 // a course is a folder with a .course.json in it (its subject and words). courses only sit at
-// the top, and any top level course or folder can have folders inside it, one level deep
+// the top, and folders go three deep at most, like a course, its units and their sections
+// (Math 172/Unit 6/6.1)
 
 #[derive(Serialize, Debug, PartialEq)]
 pub struct Place {
@@ -308,10 +305,51 @@ pub fn is_course(folder: &Path) -> bool {
     folder.join(".course.json").exists()
 }
 
-// the course a lecture belongs to, if any (it can be in the course or a folder inside it)
+// course, unit, section
+pub const MOST_FOLDERS: usize = 3;
+
+// the course a lecture belongs to, if any (it can be in the course or any folder inside it).
+// courses are only at the top, so it never has to look more than three folders up
 pub fn course_for(wav_path: &Path) -> Option<PathBuf> {
-    let folder = wav_path.parent()?;
-    [Some(folder), folder.parent()].into_iter().flatten().find(|dir| is_course(dir)).map(Path::to_path_buf)
+    wav_path.ancestors().skip(1).take(MOST_FOLDERS).find(|dir| is_course(dir)).map(Path::to_path_buf)
+}
+
+// every folder inside this one, all the way down, each one followed by the folders inside it.
+// it stops at three deep, so a folder someone nests further in Finder (or a link that loops)
+// can't send it on forever
+pub fn folders_inside(folder: &Path) -> Vec<PathBuf> {
+    fn walk(folder: &Path, levels_left: usize, found: &mut Vec<PathBuf>) {
+        if levels_left == 0 {
+            return;
+        }
+        for name in subfolders(folder) {
+            let inner = folder.join(name);
+            found.push(inner.clone());
+            walk(&inner, levels_left - 1, found);
+        }
+    }
+    let mut found = Vec::new();
+    walk(folder, MOST_FOLDERS, &mut found);
+    found
+}
+
+// the folder's own recordings and the ones in every folder inside it
+pub fn recordings_in_and_below(folder: &Path) -> Vec<PathBuf> {
+    let mut wavs = recordings_in(folder);
+    for inner in folders_inside(folder) {
+        wavs.extend(recordings_in(&inner));
+    }
+    wavs
+}
+
+// how many levels of folders a folder has inside it: 0 for none, 1 for Unit 6/6.1
+fn levels_inside(folder: &Path) -> usize {
+    folders_inside(folder)
+        .iter()
+        .filter_map(|inner| inner.strip_prefix(folder).ok())
+        .map(|inside| inside.components().count())
+        .max()
+        .unwrap_or(0)
 }
 
 pub(crate) fn subfolders(folder: &Path) -> Vec<String> {
@@ -326,18 +364,21 @@ pub(crate) fn subfolders(folder: &Path) -> Vec<String> {
     names
 }
 
-// every course and folder, each top level one followed by the folders inside it
+// every course and folder, each one followed by the folders inside it
 pub fn list_places(root: &Path) -> Vec<Place> {
-    let mut places = Vec::new();
-    for name in subfolders(root) {
-        let folder = root.join(&name);
-        places.push(Place { path: name.clone(), name: name.clone(), course: is_course(&folder) });
-        for inner in subfolders(&folder) {
-            places.push(Place { path: format!("{name}/{inner}"), name: inner, course: false });
-        }
-    }
-    places
+    folders_inside(root)
+        .into_iter()
+        .filter_map(|folder| {
+            let parts: Vec<String> =
+                folder.strip_prefix(root).ok()?.iter().map(|part| part.to_string_lossy().into_owned()).collect();
+            // only one at the top can be a course
+            let course = parts.len() == 1 && is_course(&folder);
+            Some(Place { path: parts.join("/"), name: parts.last()?.clone(), course })
+        })
+        .collect()
 }
+
+const TOO_DEEP: &str = "Folders go three deep at most, like Math 172 › Unit 6 › 6.1";
 
 // folder names become real folders in Finder, so keep them to things Finder is happy with
 pub fn check_folder_name(name: &str) -> Result<String, String> {
@@ -354,11 +395,11 @@ pub fn check_folder_name(name: &str) -> Result<String, String> {
     Ok(name.to_string())
 }
 
-// a course or folder path like "Math 172/Homework", at most two deep
+// a course or folder path like "Math 172/Unit 6/6.1", at most three deep
 pub fn check_place(path: &str) -> Result<String, String> {
     let parts: Vec<&str> = path.split('/').collect();
-    if parts.len() > 2 {
-        return Err("Folders only go one level deep".into());
+    if parts.len() > MOST_FOLDERS {
+        return Err(TOO_DEEP.into());
     }
     let checked: Result<Vec<String>, String> = parts.into_iter().map(check_folder_name).collect();
     Ok(checked?.join("/"))
@@ -373,8 +414,8 @@ pub fn create_place(root: &Path, parent: Option<&str>, name: &str, course: bool)
             if course {
                 return Err("A course can't go inside another course or folder".into());
             }
-            if parent.contains('/') {
-                return Err("Folders only go one level deep".into());
+            if parent.split('/').count() >= MOST_FOLDERS {
+                return Err(TOO_DEEP.into());
             }
             if !root.join(&parent).is_dir() {
                 return Err(format!("{parent} isn't there anymore"));
@@ -449,9 +490,10 @@ pub fn rename_place(root: &Path, path: &str, new_name: &str) -> Result<String, S
     Ok(new_path)
 }
 
-// moves a folder into a course or a top level folder (into: Some), or back out to the top (None).
-// returns its new path. courses stay at the top, and folders only go one level deep, so a folder
-// with folders inside it can only sit at the top. its lectures keep their order
+// moves a folder into a course or another folder (into: Some), or back out to the top (None).
+// returns its new path. courses stay at the top, and a folder goes in only if it and the folders
+// inside it still fit three deep (Unit 6 with its sections can go into Math 172, not into
+// Math 172/Homework). its lectures keep their order, the ones in its folders too
 pub fn move_place(root: &Path, path: &str, into: Option<&str>) -> Result<String, String> {
     let path = check_place(path)?;
     let name = path.rsplit('/').next().unwrap_or(&path).to_string();
@@ -462,17 +504,22 @@ pub fn move_place(root: &Path, path: &str, into: Option<&str>) -> Result<String,
     let new_path = match into {
         Some(into) => {
             let into = check_place(into)?;
-            if into.contains('/') {
-                return Err("Folders only go one level deep".into());
-            }
             if into == path {
                 return Ok(path);
             }
-            if is_course(&folder) {
+            if into.starts_with(&format!("{path}/")) {
+                return Err(format!("{name} can't go inside one of its own folders"));
+            }
+            if !path.contains('/') && is_course(&folder) {
                 return Err(format!("{name} is a course, and courses stay at the top"));
             }
-            if !subfolders(&folder).is_empty() {
-                return Err(format!("{name} has folders inside it, and folders only go one level deep"));
+            let levels = into.split('/').count() + 1 + levels_inside(&folder);
+            if levels > MOST_FOLDERS {
+                return Err(if levels_inside(&folder) > 0 {
+                    format!("{name} has folders inside it, so it can't go that deep. {TOO_DEEP}")
+                } else {
+                    TOO_DEEP.to_string()
+                });
             }
             if !root.join(&into).is_dir() {
                 return Err(format!("{into} isn't there anymore"));
@@ -489,9 +536,13 @@ pub fn move_place(root: &Path, path: &str, into: Option<&str>) -> Result<String,
     }
     fs::rename(&folder, root.join(&new_path)).map_err(|e| e.to_string())?;
 
+    // the folders inside it moved along, so their order goes with them
     let mut order = load_order(root);
-    if let Some(files) = order.remove(&path) {
-        order.insert(new_path.clone(), files);
+    let moved: Vec<String> = order.keys().filter(|key| **key == path || key.starts_with(&format!("{path}/"))).cloned().collect();
+    for key in moved {
+        if let Some(files) = order.remove(&key) {
+            order.insert(format!("{new_path}{}", &key[path.len()..]), files);
+        }
     }
     write_order(root, &order)?;
     Ok(new_path)
@@ -504,16 +555,15 @@ pub fn delete_place(root: &Path, path: &str) -> Result<(), String> {
     let folder = root.join(&path);
     let up = folder.parent().ok_or("That isn't a folder")?.to_path_buf();
 
-    let mut inner: Vec<PathBuf> = subfolders(&folder).into_iter().map(|name| folder.join(name)).collect();
-    inner.push(folder.clone());
-    for dir in &inner {
-        for wav_path in recordings_in(dir) {
-            move_lecture(&wav_path, &up)?;
-        }
+    for wav_path in recordings_in_and_below(&folder) {
+        move_lecture(&wav_path, &up)?;
     }
 
+    // the deepest folders go first, so each one is empty when it's removed
+    let mut inner = folders_inside(&folder);
+    inner.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
+    inner.push(folder.clone());
     let _ = fs::remove_file(folder.join(".course.json"));
-    let _ = fs::remove_file(folder.join(".DS_Store"));
     for dir in &inner {
         let _ = fs::remove_file(dir.join(".DS_Store"));
         fs::remove_dir(dir).map_err(|_| format!("{} has other files in it, so it was left alone in Finder", file_name(dir)))?;
@@ -884,11 +934,15 @@ mod tests {
         create_place(&root, None, "Old notes", false).unwrap();
 
         assert!(create_place(&root, Some("Math 172"), "Calc", true).is_err());
-        assert!(create_place(&root, Some("Math 172/Homework"), "Deeper", false).is_err());
+        assert_eq!(create_place(&root, Some("Math 172/Homework"), "Week 1", false).unwrap(), "Math 172/Homework/Week 1");
+        assert!(create_place(&root, Some("Math 172/Homework/Week 1"), "Too deep", false).is_err());
 
         let places = list_places(&root);
         let summary: Vec<(&str, bool)> = places.iter().map(|p| (p.path.as_str(), p.course)).collect();
-        assert_eq!(summary, [("Math 172", true), ("Math 172/Homework", false), ("Old notes", false)]);
+        assert_eq!(
+            summary,
+            [("Math 172", true), ("Math 172/Homework", false), ("Math 172/Homework/Week 1", false), ("Old notes", false)]
+        );
     }
 
     #[test]
@@ -1173,13 +1227,13 @@ mod tests {
         assert!(root.join("Math 172/Unit 6/lecture-1.wav").exists());
         assert_eq!(load_order(&root).get("Math 172/Unit 6"), Some(&vec!["lecture-1.wav".to_string()]));
 
-        // a course stays at the top, and nothing goes two deep
+        // a course stays at the top, and nothing goes more than three deep
         create_place(&root, None, "Physics", true).unwrap();
         assert!(move_place(&root, "Physics", Some("Math 172")).is_err());
         create_place(&root, None, "Old", false).unwrap();
         create_place(&root, Some("Old"), "Inside", false).unwrap();
-        assert!(move_place(&root, "Old", Some("Math 172")).is_err());
-        assert!(move_place(&root, "Old/Inside", Some("Math 172/Unit 6")).is_err());
+        assert!(move_place(&root, "Old", Some("Math 172/Unit 6")).is_err());
+        assert_eq!(move_place(&root, "Old/Inside", Some("Math 172/Unit 6")).unwrap(), "Math 172/Unit 6/Inside");
 
         // a name already taken in there
         create_place(&root, None, "Homework", false).unwrap();
@@ -1189,6 +1243,60 @@ mod tests {
         // and back out to the top
         assert_eq!(move_place(&root, "Math 172/Unit 6", None).unwrap(), "Unit 6");
         assert!(root.join("Unit 6/lecture-1.wav").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_course_holds_units_and_their_sections() {
+        let root = std::env::temp_dir().join(format!("lecture-units-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        create_place(&root, None, "Math 172", true).unwrap();
+        create_place(&root, None, "Unit 6", false).unwrap();
+        create_place(&root, Some("Unit 6"), "6.1", false).unwrap();
+        create_place(&root, Some("Unit 6"), "6.2", false).unwrap();
+        save_lecture(&root.join("Unit 6/6.1"), 100);
+        save_order(&root, Some("Unit 6/6.1"), vec!["lecture-100.wav".into()]).unwrap();
+
+        // the whole unit goes into the course, its sections and their order along with it
+        assert_eq!(move_place(&root, "Unit 6", Some("Math 172")).unwrap(), "Math 172/Unit 6");
+        let wav = root.join("Math 172/Unit 6/6.1/lecture-100.wav");
+        assert!(wav.exists());
+        assert_eq!(load_order(&root).get("Math 172/Unit 6/6.1"), Some(&vec!["lecture-100.wav".to_string()]));
+
+        // three folders down still belongs to the course
+        assert_eq!(course_for(&wav), Some(root.join("Math 172")));
+        assert_eq!(list_lectures(&root)[0].folder.as_deref(), Some("Math 172/Unit 6/6.1"));
+        assert_eq!(recordings_in_and_below(&root.join("Math 172")), vec![wav.clone()]);
+
+        // a unit with sections can't go into a folder that's already inside a course,
+        // and nothing goes into one of its own folders
+        create_place(&root, Some("Math 172"), "Homework", false).unwrap();
+        assert!(move_place(&root, "Math 172/Unit 6", Some("Math 172/Homework")).is_err());
+        assert!(move_place(&root, "Math 172/Unit 6", Some("Math 172/Unit 6/6.2")).is_err());
+        assert!(root.join("Math 172/Unit 6/6.1/lecture-100.wav").exists());
+
+        // a section can move to another unit
+        create_place(&root, Some("Math 172"), "Unit 7", false).unwrap();
+        assert_eq!(move_place(&root, "Math 172/Unit 6/6.2", Some("Math 172/Unit 7")).unwrap(), "Math 172/Unit 7/6.2");
+
+        // deleting the unit moves its sections' lectures up into the course, nothing is lost
+        delete_place(&root, "Math 172/Unit 6").unwrap();
+        assert!(!root.join("Math 172/Unit 6").exists());
+        assert!(root.join("Math 172/lecture-100.wav").exists());
+        assert!(root.join("Math 172/lecture-100.json").exists());
+        assert!(!load_order(&root).keys().any(|key| key.starts_with("Math 172/Unit 6")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folders_nested_deeper_in_finder_dont_send_the_scan_on_forever() {
+        let root = std::env::temp_dir().join(format!("lecture-too-deep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("A/B/C/D/E")).unwrap();
+        let paths: Vec<String> = list_places(&root).into_iter().map(|place| place.path).collect();
+        assert_eq!(paths, ["A", "A/B", "A/B/C"]);
+        assert!(check_place("A/B/C/D").is_err());
         let _ = fs::remove_dir_all(&root);
     }
 }

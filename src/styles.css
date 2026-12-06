@@ -815,6 +815,11 @@ li:has(> .lecture-item.open) > .name-suggestion {
   display: none;
 }
 
+/* a unit's sections step in a little less, so their names keep room */
+.folder-lectures .folder-lectures {
+  margin-left: 9px;
+}
+
 .lecture-row {
   display: flex;
   align-items: center;

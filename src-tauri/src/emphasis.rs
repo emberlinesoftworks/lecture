@@ -437,10 +437,7 @@ pub fn sorted_notes(lines: &[Segment], file: &str, lecture_day: &str, course: &C
 }
 
 pub fn course_notes(folder: &std::path::Path, course: &Course, today: &str, minutes_behind_utc: i64) -> Vec<ExamGroup> {
-    let mut wavs = crate::lectures::recordings_in(folder);
-    for inner in crate::lectures::subfolders(folder) {
-        wavs.extend(crate::lectures::recordings_in(&folder.join(inner)));
-    }
+    let wavs = crate::lectures::recordings_in_and_below(folder);
 
     // your exams, then whatever else comes up
     let mut groups: Vec<ExamGroup> = course
