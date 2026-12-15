@@ -1584,7 +1584,8 @@ const waitingFor: Record<string, string> = {
   "after-class": "Will suggest a name after class",
   "after-transcribing": "Will suggest a name when transcribing is done",
   "after-others": "Will suggest a name next",
-  paused: "Paused, will finish when your Mac is free",
+  // a class or an import started partway through, and whisper goes first
+  paused: "Paused while Lecture records or transcribes, picks up by itself after",
   // the helper takes a short break when the Mac warms up, then carries on by itself
   cooling: "Cooling down for a moment, your Mac is warm",
 };
@@ -4291,7 +4292,7 @@ function folderTarget(current: FolderDrag, x: number, y: number): { into: string
   if (!under || !under.closest("#sidebar-scroll, .sidebar-scroll, #lecture-list")) return { into: null, refused: null };
   const own = current.place.path;
   const parent = parentOf(own) ?? "";
-  let folder = under.closest<HTMLElement>(".folder");
+  let folder = folderUnder(under, y);
   if (!folder) return { into: parent ? "" : null, refused: null };
   let refused: string | null = null;
   while (folder) {
@@ -5499,12 +5500,38 @@ let droppingFiles = false;
 // so they go where Save to says. "" is the main list (Lectures)
 let dropInto: string | undefined;
 
+// on a Mac the drop position comes in the window's points, the same units as the page, even
+// though Tauri calls it physical (wry passes macOS's draggingLocation through as is). dividing it
+// by the screen's scale put the spot at half the height on a Retina screen, so a file had to be
+// dropped well below a folder to land in it. Windows should send real pixels, still to be
+// checked when there's a Windows build
+const onMac = navigator.userAgent.includes("Mac");
+
 function placeUnderDrop(position: { x: number; y: number }): string | undefined {
-  // the position comes in the screen's real pixels
-  const scale = window.devicePixelRatio || 1;
+  // read each time: the window can move to a screen with a different scale
+  const scale = onMac ? 1 : window.devicePixelRatio || 1;
   const under = document.elementFromPoint(position.x / scale, position.y / scale) as HTMLElement | null;
   if (!under?.closest("#lecture-list")) return undefined;
-  return under.closest<HTMLElement>(".folder")?.dataset.folder ?? "";
+  return folderUnder(under, position.y / scale)?.dataset.folder ?? "";
+}
+
+// the course or folder under the mouse. the few pixels between a unit's sections belong to the
+// unit, so a drop meant for 7.4 that landed in the gap above it went into Unit 7. in a gap, the
+// nearest section wins
+function folderUnder(under: HTMLElement, y: number) {
+  const folder = under.closest<HTMLElement>(".folder");
+  if (!folder || under.closest(".folder-header, .lecture-row")) return folder;
+  let nearest: HTMLElement | null = null;
+  let nearestGap = 12;
+  for (const inner of folder.querySelectorAll<HTMLElement>(":scope > .folder-lectures > .folder")) {
+    const box = inner.querySelector(":scope > .folder-header")!.getBoundingClientRect();
+    const gap = y < box.top ? box.top - y : y > box.bottom ? y - box.bottom : 0;
+    if (gap < nearestGap) {
+      nearest = inner;
+      nearestGap = gap;
+    }
+  }
+  return nearest ?? folder;
 }
 
 function showDropPlace(position: { x: number; y: number }) {
