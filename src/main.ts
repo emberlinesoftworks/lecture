@@ -151,6 +151,17 @@ function formatTime(milliseconds: number) {
   return hours > 0 ? `${hours}:${minutes}:${seconds}` : `${minutes}:${seconds}`;
 }
 
+// "8 min", "1 hr 12 min", or "40 sec" for a really short one
+function formatLength(milliseconds: number) {
+  const totalSeconds = Math.max(1, Math.round(milliseconds / 1000));
+  if (totalSeconds < 60) return `${totalSeconds} sec`;
+  const totalMinutes = Math.round(totalSeconds / 60);
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours === 0) return `${minutes} min`;
+  return minutes === 0 ? `${hours} hr` : `${hours} hr ${minutes} min`;
+}
+
 // recordings are named by when they started, e.g. "Sat, Nov 14, 11:47 PM"
 function formatDate(unixSeconds: number) {
   const when = new Date(unixSeconds * 1000);
@@ -1807,14 +1818,14 @@ listen<[string, string]>("naming-stopped", (event) => {
   }
 });
 
-// the language model lecture names need, on the Speech model screen (not on the first
+// the language model behind names, notes and flashcards, in Settings (not on the first
 // launch, one download is plenty to start with)
 const languageModel = document.querySelector<HTMLElement>("#language-model")!;
 const languageModelNote = document.querySelector<HTMLElement>("#language-model-note")!;
 const languageModelTrack = document.querySelector<HTMLElement>("#language-model-track")!;
 const languageModelFill = document.querySelector<HTMLElement>("#language-model-fill")!;
 const languageModelButton = document.querySelector<HTMLButtonElement>("#language-model-button")!;
-const ABOUT_NAMES = "Suggests a name for each lecture after it's transcribed, right on your Mac.";
+const ABOUT_NAMES = "Writes notes, makes flashcards and suggests a name for each lecture after it's transcribed, right on your Mac.";
 let languageModelState: "missing" | "downloading" | "ready" = "missing";
 const removeModelDialog = document.querySelector<HTMLDialogElement>("#remove-model-dialog")!;
 
@@ -1892,7 +1903,7 @@ languageModelButton.addEventListener("click", async () => {
   setupError.textContent = "";
   try {
     await invoke("plugin:lecture-pro|download_language_model");
-    drawLanguageModel("ready", `${ABOUT_NAMES} Downloaded. New lectures get a name suggestion after they're transcribed.`);
+    drawLanguageModel("ready", `${ABOUT_NAMES} Downloaded. New lectures get all three after they're transcribed.`);
   } catch (error) {
     // right in the box, where you're already looking
     const stopped = String(error) === "Stopped";
@@ -3363,9 +3374,19 @@ function showLectureName(title: string | null | undefined) {
   showTitleSuggestion();
 }
 
-// "Mon, Nov 16, 11:06 AM · 47:38 · 3 marks"
+// "Dec 14 · 47 min · 3 marks" in the list, the full date is on the lecture itself.
+// an untitled one keeps its time, or three from the same day would look the same
 function lectureDetails(lecture: LectureSummary) {
-  let details = `${formatDate(lecture.recorded_at)} · ${formatTime(lecture.duration_ms)}`;
+  const when = new Date(lecture.recorded_at * 1000);
+  const date = when.toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    ...(when.getFullYear() !== new Date().getFullYear() ? { year: "numeric" } : {}),
+    ...(lecture.title ? {} : { hour: "numeric", minute: "2-digit" }),
+  });
+  let details = date;
+  // nothing yet while it's still being transcribed
+  if (lecture.duration_ms > 0) details += ` · ${formatLength(lecture.duration_ms)}`;
   if (lecture.mark_count > 0) {
     details += ` · ${lecture.mark_count} ${lecture.mark_count === 1 ? "mark" : "marks"}`;
   }
@@ -3713,6 +3734,7 @@ function buildLecture(lecture: LectureSummary) {
   name.textContent = lectureName(lecture);
   preview.textContent = lecture.preview;
   details.textContent = lectureDetails(lecture);
+  details.title = formatDate(lecture.recorded_at);
 
   button.append(name);
   // the first words are only worth the space when there's no name to tell lectures apart
@@ -3747,6 +3769,7 @@ function buildEditableLecture(lecture: LectureSummary) {
   const details = document.createElement("span");
   details.className = "lecture-details";
   details.textContent = lectureDetails(lecture);
+  details.title = formatDate(lecture.recorded_at);
   text.append(title, details);
 
   const rename = () => {
@@ -4911,6 +4934,18 @@ function closeCourse() {
   if (currentPath.includes(`/${openCourseName}/`)) openLecture(currentPath);
 }
 
+// the word fixes button on the course you're looking at stays lit. watches the page and the
+// list, since a few places hide the page and the list gets rebuilt all the time
+function markCoursePage() {
+  document.querySelectorAll<HTMLElement>(".course-button").forEach((button) => {
+    const folder = button.closest<HTMLElement>(".folder")?.dataset.folder;
+    button.classList.toggle("on-page", !coursePage.hidden && folder === openCourseName);
+  });
+}
+const watchCoursePage = new MutationObserver(markCoursePage);
+watchCoursePage.observe(coursePage, { attributes: true, attributeFilter: ["hidden"] });
+watchCoursePage.observe(lectureList, { childList: true });
+
 function drawWords() {
   wordList.replaceChildren(
     ...openCourseSettings.words.map((entry, index) => {
@@ -5008,6 +5043,9 @@ type ModelStatus = {
 let modelStatus: ModelStatus | undefined;
 let pickedModel: ModelChoice = "accurate";
 let downloading = false;
+let switching = false;
+// the welcome screen picks then downloads. Settings switches when you click a card
+let firstLaunchSetup = false;
 
 // the way Finder counts (1 GB = 1,000,000,000 bytes), so sizes here match what you see there
 function formatSize(bytes: number) {
@@ -5023,15 +5061,31 @@ function pickModel(choice: ModelChoice) {
   if (choice === "accurate" && !modelStatus?.pro) choice = "fast";
   pickedModel = choice;
   modelChoices.forEach((button) => {
-    button.setAttribute("aria-checked", String(button.dataset.choice === choice));
+    const which = button.dataset.choice as ModelChoice;
+    button.setAttribute("aria-checked", String(which === choice));
+    const state = button.querySelector<HTMLElement>(".model-choice-state")!;
+    if (which === modelStatus?.current) state.textContent = "In use";
+    else if (isDownloaded(which)) state.textContent = "Downloaded";
+    else state.textContent = "";
   });
 
-  if (choice === modelStatus?.current) {
-    downloadButton.textContent = "In use";
-    downloadButton.disabled = true;
-  } else {
-    downloadButton.textContent = isDownloaded(choice) ? "Use this model" : "Download";
-    downloadButton.disabled = false;
+  // the one you're already using doesn't need a button
+  downloadButton.hidden = choice === modelStatus?.current;
+  downloadButton.disabled = false;
+  downloadButton.textContent = isDownloaded(choice) ? "Use this model" : "Download";
+}
+
+async function switchModel(choice: ModelChoice) {
+  switching = true;
+  setupError.textContent = "";
+  try {
+    await invoke("use_model", { choice });
+    await refreshModelStatus();
+  } catch (error) {
+    setupError.textContent = String(error);
+  } finally {
+    switching = false;
+    pickModel(modelStatus?.current ?? choice);
   }
 }
 
@@ -5040,6 +5094,9 @@ function showSetup(firstLaunch: boolean) {
   setup.hidden = false;
   recorder.hidden = true;
   playback.hidden = true;
+  firstLaunchSetup = firstLaunch;
+  // the logo is for the welcome, Settings fits without scrolling without it
+  setup.classList.toggle("settings", !firstLaunch);
   setupTitle.textContent = firstLaunch ? "Welcome to Lecture" : "Settings";
   // the welcome words only make sense the first time
   setupText.textContent = firstLaunch ? WELCOME_TEXT : "The speech model turns what's said into text, right on your Mac.";
@@ -5098,7 +5155,12 @@ async function refreshModelStatus() {
 
 modelChoices.forEach((button) => {
   button.addEventListener("click", () => {
-    if (!downloading) pickModel(button.dataset.choice as ModelChoice);
+    if (downloading || switching) return;
+    const choice = button.dataset.choice as ModelChoice;
+    pickModel(choice);
+    // in Settings one that's already on the Mac switches right away. one that isn't waits for
+    // Download, a 1.6 GB download shouldn't start from a stray click
+    if (!firstLaunchSetup && choice !== modelStatus?.current && isDownloaded(choice)) switchModel(choice);
   });
 });
 
@@ -5115,11 +5177,10 @@ listen<[number, number]>("download-progress", (event) => {
 downloadButton.addEventListener("click", async () => {
   setupError.textContent = "";
 
-  // already downloaded, just switch to it
+  // already downloaded (Lecture reinstalled, say), just switch to it
   if (isDownloaded(pickedModel)) {
-    await invoke("use_model", { choice: pickedModel });
-    await refreshModelStatus();
-    hideSetup();
+    await switchModel(pickedModel);
+    if (firstLaunchSetup && modelStatus?.current) hideSetup();
     return;
   }
 
@@ -5134,8 +5195,13 @@ downloadButton.addEventListener("click", async () => {
   try {
     await invoke("download_model", { choice: pickedModel });
     await refreshModelStatus();
-    hideSetup();
-    statusText.textContent = "All set. Press Record when class starts.";
+    if (firstLaunchSetup) {
+      hideSetup();
+      statusText.textContent = "All set. Press Record when class starts.";
+    } else {
+      // stay in Settings, the card now says In use
+      pickModel(modelStatus?.current ?? pickedModel);
+    }
   } catch (error) {
     setupError.textContent = String(error);
     downloadButton.disabled = false;

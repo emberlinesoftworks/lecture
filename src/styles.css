@@ -794,6 +794,11 @@ li:has(> .lecture-item.open) > .name-suggestion {
   font-variant-numeric: tabular-nums;
 }
 
+/* an open folder already shows what's in it */
+.folder-toggle[aria-expanded="true"] .folder-count {
+  display: none;
+}
+
 @media (hover: hover) and (pointer: fine) {
   .folder-toggle:hover {
     background: var(--bg-elevated-2);
@@ -1131,6 +1136,10 @@ body.dragging-lecture * {
   margin-bottom: 4px;
 }
 
+.setup.settings .setup-mark {
+  display: none;
+}
+
 .setup-title {
   margin: 0;
   font-family: var(--font-display);
@@ -1223,6 +1232,24 @@ body.dragging-lecture * {
   color: var(--text-muted);
   font-size: 14px;
   line-height: 1.5;
+}
+
+.model-choice-bottom {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+/* In use, or Downloaded for one you can switch to */
+.model-choice-state {
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+
+.model-choice[aria-checked="true"] .model-choice-state {
+  color: var(--accent-hot);
+  font-weight: 600;
 }
 
 .model-choice-size {
@@ -1982,12 +2009,26 @@ body.dragging-lecture * {
 
 /* --- a folder's course page --- */
 
+/* word fixes stay out of the way until the mouse is in the list, and the course you're on
+   keeps it so you can see where you are */
 .course-button {
   opacity: 0.55;
 }
 
+@media (hover: hover) and (pointer: fine) {
+  .course-button {
+    opacity: 0;
+    transition: opacity 160ms var(--ease-out);
+  }
+
+  .lecture-list:hover .course-button {
+    opacity: 0.55;
+  }
+}
+
 .folder-header:hover .course-button,
-.course-button:focus-visible {
+.course-button:focus-visible,
+.course-button.on-page {
   opacity: 1;
 }
 
