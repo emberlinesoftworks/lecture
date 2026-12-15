@@ -1470,6 +1470,8 @@ async function openLecture(path: string, jumpToLine?: number) {
     }
   } catch (error) {
     statusText.textContent = String(error);
+    // most likely it's not there anymore (deleted, or moved in Finder), so the list catches up
+    await refreshLectureList().catch(() => {});
   }
 }
 
@@ -1488,6 +1490,9 @@ function sidebarInUse() {
 }
 // a redraw put off until the menu closes (editInPlace redraws when the name is done anyway)
 let redrawWhenMenuCloses = false;
+// two redraws can overlap, like the one a menu closing lets go and the delete you picked in it.
+// only the newest one draws, or a read from before the delete puts the lecture back (Dec 15)
+let newestRedraw = 0;
 
 async function refreshLectureList() {
   // an import or a finished transcript would otherwise redraw the list under you
@@ -1495,13 +1500,16 @@ async function refreshLectureList() {
     redrawWhenMenuCloses = true;
     return;
   }
+  const redraw = ++newestRedraw;
   const [lectures, allPlaces] = await Promise.all([
     invoke<LectureSummary[]>("list_lectures"),
     invoke<Place[]>("list_places"),
   ]);
+  if (redraw !== newestRedraw) return;
   places = allPlaces;
   allLectures = lectures;
   await loadNameSuggestions(lectures);
+  if (redraw !== newestRedraw) return;
   updateRecordInto();
   // reading every lecture takes a moment, and a rename or a menu may have started meanwhile
   if (sidebarInUse()) {
