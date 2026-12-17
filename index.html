@@ -7,7 +7,7 @@
     <title>Lecture</title>
     <script type="module" src="/src/main.ts" defer></script>
   </head>
-  <body data-page="record">
+  <body data-page="home">
     <!-- the title bar is hidden, so this strip is what you drag the window by -->
     <div class="drag-bar" data-tauri-drag-region></div>
 
@@ -28,6 +28,10 @@
           </svg>
           <span class="brand-name">Lecture</span>
           <button id="edit-list" class="text-button" type="button" aria-pressed="false">Edit</button>
+          <!-- the speech model, full speed, lecture names and About -->
+          <button id="model-button" class="icon-button" type="button" aria-label="Settings" title="Settings" hidden>
+            <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="2.6" /><path d="M10 2.5v2.2M10 15.3v2.2M2.5 10h2.2M15.3 10h2.2M4.7 4.7l1.5 1.5M13.8 13.8l1.5 1.5M4.7 15.3l1.5-1.5M13.8 6.2l1.5-1.5" /></svg>
+          </button>
           <button id="collapse" class="icon-button" type="button" aria-label="Hide sidebar" title="Hide sidebar (⌘\)">
             <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M12.5 5 7.5 10l5 5" /></svg>
           </button>
@@ -46,6 +50,17 @@
           />
         </label>
 
+        <!-- the pages -->
+        <nav class="side-nav" aria-label="Pages">
+          <button class="page-tab" type="button" data-page="home">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 9.5 10 4l7 5.5V16a1 1 0 0 1-1 1h-3.5v-4.5h-5V17H4a1 1 0 0 1-1-1z" /></svg>Home
+          </button>
+          <button class="page-tab" type="button" data-page="cards">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 6.5h12v9H4zM6.5 4h9.5v9" /></svg>Flashcards
+          </button>
+        </nav>
+        <div class="side-divider"></div>
+
         <!-- only while editing the list -->
         <div id="edit-bar" class="edit-bar" hidden>
           <button id="new-course" class="text-button" type="button">New course</button>
@@ -59,22 +74,24 @@
           <p id="sidebar-empty" class="sidebar-empty" hidden></p>
         </div>
 
-        <!-- the speech model, full speed, lecture names and About -->
-        <button id="model-button" class="model-button" type="button" hidden>Settings</button>
+        <!-- goes to the Record page, and shows the time while recording -->
+        <div class="sidebar-foot">
+          <button id="rec-button" class="record-lecture" type="button">
+            <span class="rec-dot" aria-hidden="true"></span>
+            <span id="rec-label">Record a lecture</span>
+          </button>
+        </div>
       </aside>
 
       <div class="main-column">
         <!-- the pages, and REC on the right. also something to drag the window by -->
         <header class="topbar" data-tauri-drag-region>
-          <nav class="page-tabs" aria-label="Pages">
-            <button class="page-tab" type="button" data-page="lectures">Lectures</button>
-            <button class="page-tab" type="button" data-page="cards">Flashcards</button>
-          </nav>
           <!-- only while recording, on the pages that don't have the big Mark button -->
           <button id="top-mark" class="top-mark" type="button" title="Mark this moment (⌥⌘M)" hidden>Mark</button>
-          <button id="rec-button" class="rec-button on" type="button" title="Record a lecture">
+          <!-- only with the sidebar hidden, so a recording is still in sight -->
+          <button id="top-rec" class="rec-button top-rec" type="button" title="Record a lecture">
             <span class="rec-dot" aria-hidden="true"></span>
-            <span id="rec-label">REC</span>
+            <span id="top-rec-label">REC</span>
           </button>
         </header>
 
@@ -233,7 +250,7 @@
 
         <!-- the Lectures page with nothing open yet -->
         <section id="no-lecture" class="no-lecture" hidden>
-          <p>Pick a lecture on the left, or press REC to record a new one.</p>
+          <p>Pick a lecture on the left, or press Record a lecture to record a new one.</p>
         </section>
 
         <!-- the Flashcards page: every lecture's deck, by course -->
@@ -254,28 +271,61 @@
         </section>
 
         <section id="recorder" class="recorder">
-          <p id="timer" class="timer">00:00</p>
-          <div id="meter" class="meter" aria-hidden="true"></div>
-          <button id="record" class="record" type="button" aria-pressed="false">
-            <span class="dot" aria-hidden="true"></span>
-            <span class="label">Record</span>
-          </button>
-          <button id="import" class="text-button import-button" type="button">Import a recording</button>
-          <label id="record-into-label" class="record-into" hidden>
-            Save to
-            <select id="record-into">
-              <option value="">Lectures</option>
-            </select>
-          </label>
-          <button id="mark" class="mark-button" type="button" hidden>
-            Mark this moment <kbd>⌥⌘M</kbd>
-          </button>
+          <!-- Recording, and where it's saving to -->
+          <div class="rec-head">
+            <span class="rec-pill"><span class="rec-pill-dot" aria-hidden="true"></span>Recording</span>
+            <span id="rec-marks" class="rec-marks" hidden>
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6 3h8v14l-4-3-4 3z" /></svg>
+              <span id="rec-marks-count"></span>
+            </span>
+            <label id="record-into-label" class="record-into" hidden>
+              Save to
+              <select id="record-into">
+                <option value="">Lectures</option>
+              </select>
+            </label>
+          </div>
+          <div class="rec-clock">
+            <p id="timer" class="timer">0:00</p>
+            <div id="meter" class="meter" aria-hidden="true"></div>
+          </div>
+          <!-- the class so far: how loud it was over time, with your marks on it -->
+          <section id="rec-timeline" class="rec-timeline" aria-label="The class so far">
+            <div id="rec-wave" class="rec-wave"></div>
+            <p class="rec-timeline-empty">The class draws itself here while you record. Marks show up as pins.</p>
+            <div id="rec-ticks" class="rec-ticks" aria-hidden="true"></div>
+          </section>
+          <div class="rec-actions">
+            <button id="mark" class="mark-button" type="button" hidden>
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6 3h8v14l-4-3-4 3z" /></svg>
+              Mark this moment <kbd>⌥⌘M</kbd>
+            </button>
+            <button id="record" class="record" type="button" aria-pressed="false">
+              <span class="dot" aria-hidden="true"></span>
+              <span class="label">Record</span>
+            </button>
+            <button id="import" class="text-button import-button" type="button">Import a recording</button>
+          </div>
           <p id="status" class="status" role="status">Press Record when class starts. ⌥⌘M marks a moment from any app.</p>
           <p id="record-policy" class="record-policy" hidden>
             Before recording a class, check your school's recording policy. Some professors ask you to get permission first.
           </p>
           <div id="transcribe-bar" class="transcribe-bar" role="progressbar" aria-label="Transcribing" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden><span></span></div>
           <p id="progress" class="progress"></p>
+        </section>
+
+        <!-- Home: where you left off, the next exam, and the newest lectures -->
+        <section id="home-page" class="home-page">
+          <h1 id="home-title" class="home-title">Pick up where you left off</h1>
+          <div class="home-top">
+            <article id="home-continue" class="home-card home-continue"></article>
+            <article id="home-exam" class="home-card home-exam"></article>
+          </div>
+          <div class="home-recent-head">
+            <h2>Recent lectures</h2>
+            <button id="home-all-cards" class="link-button" type="button">All flashcards</button>
+          </div>
+          <div id="home-recent" class="home-recent"></div>
         </section>
 
         <section id="playback" class="playback" hidden>
@@ -427,5 +477,7 @@
         <p id="drop-hint" class="drop-hint"></p>
       </div>
     </div>
+    <!-- a short note at the bottom, like "Not ready yet" -->
+    <p id="toast" class="toast" role="status" hidden></p>
   </body>
 </html>

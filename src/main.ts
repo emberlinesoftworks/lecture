@@ -205,13 +205,16 @@ function setRecording(isRecording: boolean) {
   } else {
     clearInterval(meterInterval);
     for (const bar of meterBars) bar.style.transform = "";
+    // the next recording starts from 0:00, not from where this one ended
+    timer.textContent = "0:00";
   }
+  drawTimeline();
 }
 
 // --- level meter ---
 // bars scroll left, newest level on the right
 
-for (let i = 0; i < 40; i++) {
+for (let i = 0; i < 26; i++) {
   const bar = document.createElement("span");
   meter.append(bar);
   meterBars.push(bar);
@@ -253,6 +256,243 @@ async function updateMeter() {
     meterBars[i].style.transform = meterBars[i + 1].style.transform;
   }
   meterBars[meterBars.length - 1].style.transform = `scaleY(${height})`;
+  rememberLoudness(height);
+}
+
+// --- the timeline on the Record page ---
+// the whole class so far, drawn on a canvas so it glides along instead of hopping every second.
+// loudness is kept a quarter second at a time on every page, but it only draws while you're looking
+
+const recWave = document.querySelector<HTMLElement>("#rec-wave")!;
+const recTicks = document.querySelector<HTMLElement>("#rec-ticks")!;
+const recTimeline = document.querySelector<HTMLElement>("#rec-timeline")!;
+const recMarks = document.querySelector<HTMLElement>("#rec-marks")!;
+const recMarksCount = document.querySelector<HTMLElement>("#rec-marks-count")!;
+const waveCanvas = document.createElement("canvas");
+waveCanvas.className = "rec-canvas";
+recWave.prepend(waveCanvas);
+
+const BUCKET_MS = 250;
+// the first 5 minutes fill the strip as they happen. after that the whole class squeezes to fit
+const SHORTEST_TIMELINE_MS = 5 * 60 * 1000;
+// a thin bar every 3 pixels, like a voice memo
+const BAR_PITCH = 3;
+const BAR_WIDTH = 2;
+// the last few seconds are brighter so you can see where now is
+const RECENT_MS = 8000;
+// marks closer than this many pixels share one time label
+const LABEL_ROOM = 56;
+// how long a new mark lights up its spot
+const MARK_FLASH_MS = 1400;
+const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)");
+
+type TimelineMark = { ms: number; addedAt: number; pin: HTMLElement };
+let loudness: number[] = [];
+let marksThisRecording: TimelineMark[] = [];
+let timelineFrame = 0;
+let lastFrameAt = 0;
+let lastTicksAt = 0;
+let waveColors = readWaveColors();
+
+function readWaveColors() {
+  const style = getComputedStyle(document.documentElement);
+  const color = (name: string) => style.getPropertyValue(name).trim();
+  return { accent: color("--accent"), hot: color("--accent-hot"), mark: color("--mark"), future: color("--line-strong") };
+}
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+  waveColors = readWaveColors();
+});
+
+function startTimeline() {
+  loudness = [];
+  for (const mark of marksThisRecording) mark.pin.remove();
+  marksThisRecording = [];
+  showMarkCount();
+  drawTimeline();
+}
+
+function rememberLoudness(height: number) {
+  if (!startTime) return;
+  const bucket = Math.floor((Date.now() - startTime) / BUCKET_MS);
+  // a slow mic call can skip a bit, so the gap gets filled with quiet instead of shifting everything
+  while (loudness.length <= bucket) loudness.push(0);
+  loudness[bucket] = Math.max(loudness[bucket], height);
+}
+
+function showMarkCount() {
+  const count = marksThisRecording.length;
+  recMarks.hidden = count === 0;
+  recMarksCount.textContent = `${count} ${count === 1 ? "mark" : "marks"}`;
+}
+
+function addTimelineMark(ms: number) {
+  const pin = document.createElement("span");
+  pin.className = "rec-pin new";
+  pin.append(makeText("span", "rec-pin-time", clockTime(ms)));
+  recWave.append(pin);
+  setTimeout(() => pin.classList.remove("new"), 900);
+  marksThisRecording.push({ ms, addedAt: Date.now(), pin });
+  showMarkCount();
+  if (page === "record") paintTimeline();
+}
+
+// starts or stops the drawing to match what's going on
+function drawTimeline() {
+  const recording = recordButton.classList.contains("recording");
+  recTimeline.classList.toggle("empty", !recording);
+  if (!recording) {
+    cancelAnimationFrame(timelineFrame);
+    timelineFrame = 0;
+    for (const mark of marksThisRecording) mark.pin.remove();
+    marksThisRecording = [];
+    showMarkCount();
+    recTicks.replaceChildren();
+    return;
+  }
+  if (page !== "record") {
+    cancelAnimationFrame(timelineFrame);
+    timelineFrame = 0;
+    return;
+  }
+  paintTimeline();
+  if (!timelineFrame) timelineFrame = requestAnimationFrame(timelineLoop);
+}
+
+// about 30 times a second is smooth enough and easy on the battery for a 2 hour class
+function timelineLoop(now: number) {
+  timelineFrame = requestAnimationFrame(timelineLoop);
+  if (now - lastFrameAt < 33) return;
+  lastFrameAt = now;
+  paintTimeline();
+}
+
+function paintTimeline() {
+  const width = recWave.clientWidth;
+  const height = recWave.clientHeight;
+  if (!width || !height) return;
+  // sized for the screen it's on, so it stays sharp moving between a Retina and a regular display
+  const ratio = window.devicePixelRatio || 1;
+  if (waveCanvas.width !== Math.round(width * ratio) || waveCanvas.height !== Math.round(height * ratio)) {
+    waveCanvas.width = Math.round(width * ratio);
+    waveCanvas.height = Math.round(height * ratio);
+  }
+  const draw = waveCanvas.getContext("2d");
+  if (!draw) return;
+  draw.setTransform(ratio, 0, 0, ratio, 0, 0);
+  draw.clearRect(0, 0, width, height);
+
+  const timeNow = Date.now();
+  const elapsed = Math.max(1, timeNow - startTime);
+  const span = Math.max(elapsed, SHORTEST_TIMELINE_MS);
+  const columns = Math.max(1, Math.floor((width - BAR_WIDTH) / BAR_PITCH) + 1);
+  const msPerColumn = span / columns;
+  const pixelsPerMs = ((columns - 1) * BAR_PITCH) / span;
+  const nowX = elapsed * pixelsPerMs;
+  const middle = height / 2;
+  // bars this close to a mark take the mark's color, so marks stand out even zoomed way out
+  const markReach = Math.max(2500, msPerColumn);
+
+  for (let column = 0; column < columns; column++) {
+    const fromMs = column * msPerColumn;
+    if (fromMs >= elapsed) break;
+    const toMs = Math.min(elapsed, fromMs + msPerColumn);
+    let loudest = 0;
+    for (let bucket = Math.floor(fromMs / BUCKET_MS); bucket * BUCKET_MS < toMs && bucket < loudness.length; bucket++) {
+      loudest = Math.max(loudest, loudness[bucket]);
+    }
+    const barHeight = Math.max(3, loudest * height);
+    const x = column * BAR_PITCH;
+    const centerMs = (fromMs + toMs) / 2;
+    if (marksThisRecording.some((mark) => Math.abs(mark.ms - centerMs) <= markReach)) {
+      draw.fillStyle = waveColors.mark;
+      draw.globalAlpha = 0.95;
+    } else if (elapsed - toMs < RECENT_MS) {
+      draw.fillStyle = waveColors.hot;
+      draw.globalAlpha = 1;
+    } else {
+      // older parts of the class fade back a little
+      draw.fillStyle = waveColors.accent;
+      draw.globalAlpha = 0.35 + 0.45 * (x / Math.max(1, nowX));
+    }
+    draw.beginPath();
+    draw.roundRect(x, middle - barHeight / 2, BAR_WIDTH, barHeight, 1);
+    draw.fill();
+  }
+
+  // the rest of the strip is a dotted line waiting to be filled
+  draw.fillStyle = waveColors.future;
+  draw.globalAlpha = 0.7;
+  for (let x = Math.ceil((nowX + 8) / 6) * 6; x < width; x += 6) draw.fillRect(x, middle - 0.75, 2, 1.5);
+
+  // a new mark lights up its spot for a moment
+  if (!reduceMotion.matches) {
+    for (const mark of marksThisRecording) {
+      const age = timeNow - mark.addedAt;
+      if (age > MARK_FLASH_MS) continue;
+      draw.fillStyle = waveColors.mark;
+      draw.globalAlpha = 0.22 * (1 - age / MARK_FLASH_MS);
+      draw.fillRect(mark.ms * pixelsPerMs - 14, 0, 28, height);
+    }
+  }
+
+  // now
+  draw.globalAlpha = 1;
+  draw.fillStyle = waveColors.hot;
+  draw.shadowColor = waveColors.accent;
+  draw.shadowBlur = 10;
+  draw.fillRect(nowX - 1, 0, 2, height);
+  draw.shadowBlur = 0;
+
+  // the pins. marks too close together share the first one's label, which counts them ("6:41 +2")
+  let labelled: TimelineMark | null = null;
+  let labelledX = -Infinity;
+  let together = 0;
+  const showTogether = () => {
+    if (!labelled) return;
+    const text = together > 0 ? `${clockTime(labelled.ms)} +${together}` : clockTime(labelled.ms);
+    const label = labelled.pin.querySelector(".rec-pin-time")!;
+    if (label.textContent !== text) label.textContent = text;
+  };
+  for (const mark of [...marksThisRecording].sort((a, b) => a.ms - b.ms)) {
+    const x = mark.ms * pixelsPerMs;
+    mark.pin.style.transform = `translateX(${x}px)`;
+    const crowded = x - labelledX < LABEL_ROOM;
+    mark.pin.classList.toggle("crowded", crowded);
+    if (crowded) {
+      together++;
+    } else {
+      showTogether();
+      labelled = mark;
+      labelledX = x;
+      together = 0;
+    }
+  }
+  showTogether();
+
+  if (performance.now() - lastTicksAt > 250) {
+    lastTicksAt = performance.now();
+    drawTicks(elapsed, span, pixelsPerMs);
+  }
+}
+
+// time along the bottom: every 1, 5, 10, 15, 30 or 60 minutes, whatever fits about five labels
+function drawTicks(elapsed: number, span: number, pixelsPerMs: number) {
+  const minutes = span / 60000;
+  const step = [1, 5, 10, 15, 30, 60].find((each) => minutes / each <= 6) ?? 60;
+  const nowX = elapsed * pixelsPerMs;
+  const ticks: HTMLElement[] = [];
+  for (let at = 0; at * 60000 < elapsed; at += step) {
+    const x = at * 60000 * pixelsPerMs;
+    // the label right before now would bump into "now"
+    if (at > 0 && nowX - x < 60) break;
+    const tick = makeText("span", "rec-tick", clockTime(at * 60000));
+    tick.style.left = `${x}px`;
+    ticks.push(tick);
+  }
+  const now = makeText("span", "rec-tick now", "now");
+  now.style.left = `${nowX}px`;
+  ticks.push(now);
+  recTicks.replaceChildren(...ticks);
 }
 
 // --- recorder size ---
@@ -271,13 +511,16 @@ new MutationObserver(updateRecorderSize).observe(recordButton, { attributes: tru
 // --- pages: Lectures, Flashcards, and Record (the REC button) ---
 // the lecture that's open stays open while you go to another page
 
-type Page = "lectures" | "cards" | "record";
-let page: Page = "record";
+type Page = "home" | "lectures" | "cards" | "record";
+let page: Page = "home";
 const noLecture = document.querySelector<HTMLElement>("#no-lecture")!;
 const decksPage = document.querySelector<HTMLElement>("#decks-page")!;
+const homePage = document.querySelector<HTMLElement>("#home-page")!;
 const pageTabs = [...document.querySelectorAll<HTMLButtonElement>(".page-tab")];
 const recButton = document.querySelector<HTMLButtonElement>("#rec-button")!;
 const recLabel = document.querySelector<HTMLElement>("#rec-label")!;
+const topRec = document.querySelector<HTMLButtonElement>("#top-rec")!;
+const topRecLabel = document.querySelector<HTMLElement>("#top-rec-label")!;
 const topMark = document.querySelector<HTMLButtonElement>("#top-mark")!;
 
 // Mark sits next to REC while recording, except on the Record page, which has its own
@@ -299,11 +542,15 @@ function setPage(next: Page) {
     else tab.removeAttribute("aria-current");
   }
   recButton.classList.toggle("on", next === "record");
+  topRec.classList.toggle("on", next === "record");
   // the model screen and a course page close when you go somewhere else
   if (!setup.hidden && modelStatus?.current) hideSetup();
   if (next !== "lectures" && !coursePage.hidden) closeCourse();
   decksPage.hidden = next !== "cards";
   if (next === "cards") drawDecks();
+  homePage.hidden = next !== "home";
+  if (next === "home") drawHome();
+  if (next === "record") drawTimeline();
   updateRecorderSize();
   updateBackToPlaying();
   showTopMark();
@@ -311,29 +558,301 @@ function setPage(next: Page) {
 
 for (const tab of pageTabs) {
   tab.addEventListener("click", () => setPage(tab.dataset.page as Page));
+  // the page Lecture opens on is lit from the start
+  if (tab.dataset.page === page) tab.setAttribute("aria-current", "page");
 }
 recButton.addEventListener("click", () => setPage("record"));
+topRec.addEventListener("click", () => setPage("record"));
 
-// REC shows the time while it's recording, on any page
-new MutationObserver(() => {
+// the record buttons show the time while it's recording, on any page
+function showRecording() {
   const live = recordButton.classList.contains("recording");
   recButton.classList.toggle("live", live);
-  recLabel.textContent = live ? `REC ${timer.textContent}` : "REC";
-}).observe(timer, { childList: true, characterData: true, subtree: true });
+  recLabel.textContent = live ? `Recording · ${timer.textContent}` : "Record a lecture";
+  topRec.classList.toggle("live", live);
+  topRecLabel.textContent = live ? `REC ${timer.textContent}` : "REC";
+}
+new MutationObserver(showRecording).observe(timer, { childList: true, characterData: true, subtree: true });
 new MutationObserver(() => {
-  const live = recordButton.classList.contains("recording");
-  recButton.classList.toggle("live", live);
-  recLabel.textContent = live ? `REC ${timer.textContent}` : "REC";
+  showRecording();
   showTopMark();
 }).observe(recordButton, { attributes: true, attributeFilter: ["class"] });
 
 // opening a lecture from the list, a search or a course goes to the Lectures page
 function openFromList(path: string, jumpToLine?: number) {
+  // there's no Lectures tab anymore, so clicking the open lecture from another page just goes
+  // back to it, still playing where it was, instead of loading it again
+  if (path === currentPath && jumpToLine === undefined && page !== "lectures" && coursePage.hidden && setup.hidden) {
+    setPage("lectures");
+    return Promise.resolve();
+  }
   // the deck you were studying belongs to the old lecture
   studying = false;
   setPage("lectures");
   return openLecture(path, jumpToLine);
 }
+
+// --- Home: where you left off, the next exam, the newest lectures ---
+
+const homeTitle = document.querySelector<HTMLElement>("#home-title")!;
+const homeContinue = document.querySelector<HTMLElement>("#home-continue")!;
+const homeExam = document.querySelector<HTMLElement>("#home-exam")!;
+const homeRecent = document.querySelector<HTMLElement>("#home-recent")!;
+const toast = document.querySelector<HTMLElement>("#toast")!;
+let toastTimer = 0;
+let homeDrawn = 0;
+
+// a short note at the bottom that goes away by itself
+function showToast(text: string) {
+  toast.textContent = text;
+  toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => (toast.hidden = true), 2600);
+}
+
+// the Record page's "Press Record when class starts" isn't news anywhere else, so Home and the
+// Lectures page leave it out. what a job says (transcribing, exported) still shows there
+new MutationObserver(() => {
+  statusText.classList.toggle("hint", /Press Record when class starts/.test(statusText.textContent ?? ""));
+}).observe(statusText, { childList: true, characterData: true, subtree: true });
+statusText.classList.toggle("hint", /Press Record when class starts/.test(statusText.textContent ?? ""));
+
+// for the buttons that are there but don't do anything yet
+function notReadyYet() {
+  showToast("Not ready yet, coming in 1.0");
+}
+
+// the last lecture you opened, by file name like the listening spots, so moving it doesn't lose it
+function rememberLastLecture(path: string) {
+  try {
+    localStorage.setItem("lastLecture", path.slice(path.lastIndexOf("/") + 1));
+  } catch {
+    // nowhere to keep it, Home shows the newest lecture instead
+  }
+}
+
+function lastLecture() {
+  let file = "";
+  try {
+    file = localStorage.getItem("lastLecture") ?? "";
+  } catch {
+    // same as never having opened one
+  }
+  return file ? allLectures.find((lecture) => lecture.path.endsWith(`/${file}`)) : undefined;
+}
+
+function newestFirst() {
+  return [...allLectures].sort((a, b) => b.recorded_at - a.recorded_at);
+}
+
+function makeButton(text: string, className: string, onClick: () => void) {
+  const made = document.createElement("button");
+  made.type = "button";
+  made.className = className;
+  made.textContent = text;
+  made.addEventListener("click", onClick);
+  return made;
+}
+
+function makeText(tag: string, className: string, text: string) {
+  const made = document.createElement(tag);
+  made.className = className;
+  made.textContent = text;
+  return made;
+}
+
+// "0:38", "8:07", "1:02:15" for a spot in a lecture
+function clockTime(milliseconds: number) {
+  const total = Math.max(0, Math.floor(milliseconds / 1000));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = String(total % 60).padStart(2, "0");
+  return hours > 0 ? `${hours}:${String(minutes).padStart(2, "0")}:${seconds}` : `${minutes}:${seconds}`;
+}
+
+// what Pro made for a lecture. nothing at all without Pro, or if it can't tell
+async function whatsReady(path: string) {
+  const [cards, notes, slides] = await Promise.all([
+    proNames ? invoke<Card[] | null>("plugin:lecture-pro|lecture_flashcards", { path }).catch(() => null) : null,
+    proNames ? invoke<LectureNotes>("plugin:lecture-pro|lecture_notes", { path }).catch(() => null) : null,
+    invoke<string | null>("lecture_slides", { path }).catch(() => null),
+  ]);
+  return { cards: cards?.length ?? 0, notes: Boolean(notes?.short || notes?.step_by_step), slides: Boolean(slides) };
+}
+
+// play it from where you stopped
+async function resumeLecture(path: string) {
+  await openFromList(path);
+  if (currentPath !== path) return;
+  // a fresh load seeks to the saved spot once it knows the length, so it plays after that
+  if (player.readyState >= 1) player.play().catch(() => {});
+  else player.addEventListener("loadedmetadata", () => player.play().catch(() => {}), { once: true });
+}
+
+async function readNotes(path: string) {
+  await openFromList(path);
+  if (currentPath === path) showView("notes");
+}
+
+// the list redraws a lot while Pro is working, and Home reads a few things for each lecture,
+// so a burst of redraws becomes one
+let homeSoon = 0;
+function drawHomeSoon() {
+  clearTimeout(homeSoon);
+  homeSoon = window.setTimeout(drawHome, 400);
+}
+
+function studyFromHome(lecture: LectureSummary) {
+  setPage("cards");
+  studyDeck(lecture);
+}
+
+async function drawHome() {
+  const drawing = ++homeDrawn;
+  const newest = newestFirst();
+  const last = lastLecture();
+  const pick = last ?? newest[0];
+  homeTitle.textContent = last ? "Pick up where you left off" : allLectures.length ? "Your newest lecture" : "Welcome to Lecture";
+
+  // the lectures under the top card, the one up top isn't repeated
+  const recent = newest.filter((lecture) => lecture !== pick).slice(0, 6);
+  const ready = await Promise.all([pick, ...recent].map((lecture) => (lecture ? whatsReady(lecture.path) : null)));
+  if (drawing !== homeDrawn || page !== "home") return;
+
+  drawContinue(pick, ready[0]);
+  drawRecent(recent, ready.slice(1));
+  drawNextExam();
+}
+
+function drawContinue(lecture: LectureSummary | undefined, ready: Awaited<ReturnType<typeof whatsReady>> | null) {
+  homeContinue.replaceChildren();
+  if (!lecture) {
+    homeContinue.append(
+      makeText("h2", "home-card-title", "Record your first lecture"),
+      makeText("p", "home-card-meta", "Press Record a lecture when class starts, or bring in a recording you already have."),
+    );
+    const actions = document.createElement("div");
+    actions.className = "home-actions";
+    actions.append(
+      makeButton("Record a lecture", "home-button primary", () => setPage("record")),
+      makeButton("Import a recording", "home-button", () => importButton.click()),
+    );
+    homeContinue.append(actions);
+    return;
+  }
+
+  const spot = savedSpot(lecture.path);
+  const length = lecture.duration_ms / 1000;
+  const meta = [spot > 0 ? `Stopped at ${clockTime(spot * 1000)} of ${clockTime(lecture.duration_ms)}` : lectureDetails(lecture)];
+  if (ready?.notes) meta.push("Notes ready");
+  if (ready?.cards) meta.push(`${ready.cards} flashcards`);
+
+  homeContinue.append(
+    makeText("span", "home-where", lecture.folder ? placeLabel(lecture.folder) : "Lectures"),
+    makeText("h2", "home-card-title", lectureName(lecture)),
+    makeText("p", "home-card-meta", meta.join(" · ")),
+  );
+  // how far in you are, the same orange as the player
+  const bar = document.createElement("div");
+  bar.className = "home-progress";
+  const fill = document.createElement("span");
+  fill.style.width = `${length > 0 ? Math.min(100, (spot / length) * 100) : 0}%`;
+  bar.append(fill);
+  homeContinue.append(bar);
+
+  const actions = document.createElement("div");
+  actions.className = "home-actions";
+  actions.append(makeButton(spot > 0 ? "Resume" : "Play", "home-button primary", () => resumeLecture(lecture.path)));
+  if (ready?.notes) actions.append(makeButton("Read the notes", "home-button", () => readNotes(lecture.path)));
+  if (ready?.cards) actions.append(makeButton(`Study ${ready.cards} cards`, "home-button", () => studyFromHome(lecture)));
+  homeContinue.append(actions);
+}
+
+function drawRecent(lectures: LectureSummary[], ready: (Awaited<ReturnType<typeof whatsReady>> | null)[]) {
+  homeRecent.replaceChildren();
+  homeRecent.previousElementSibling!.toggleAttribute("hidden", lectures.length === 0);
+  lectures.forEach((lecture, index) => {
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = "home-lecture";
+    card.append(
+      makeText("span", "home-where", lecture.folder ? placeLabel(lecture.folder) : "Lectures"),
+      makeText("span", "home-lecture-title", lectureName(lecture)),
+      makeText("span", "home-card-meta", lectureDetails(lecture)),
+    );
+    const has = ready[index];
+    const chips = document.createElement("span");
+    chips.className = "home-chips";
+    if (has?.notes) chips.append(makeText("span", "home-chip notes-chip", "Notes"));
+    if (has?.cards) chips.append(makeText("span", "home-chip notes-chip", `${has.cards} cards`));
+    if (has?.slides) chips.append(makeText("span", "home-chip", "Slides"));
+    if (chips.childElementCount) card.append(chips);
+    card.addEventListener("click", () => openFromList(lecture.path));
+    homeRecent.append(card);
+  });
+}
+
+// the next exam with a date in any course, and how many times it was mentioned
+async function drawNextExam() {
+  const drawing = homeDrawn;
+  const courses = places.filter((place) => place.course);
+  const found: { course: Place; group: ExamGroup }[] = [];
+  await Promise.all(
+    courses.map(async (course) => {
+      try {
+        const groups = await invoke<ExamGroup[]>("course_exam_notes", {
+          folder: course.path,
+          today: todayString(),
+          minutesBehindUtc: new Date().getTimezoneOffset(),
+        });
+        for (const group of groups) if (!group.past && group.date) found.push({ course, group });
+      } catch {
+        // a course it can't read just doesn't count
+      }
+    }),
+  );
+  if (drawing !== homeDrawn || page !== "home") return;
+
+  homeExam.replaceChildren(makeText("span", "home-exam-label", "Next exam"));
+  found.sort((a, b) => (a.group.date ?? "").localeCompare(b.group.date ?? ""));
+  const next = found[0];
+  if (!next) {
+    homeExam.append(
+      makeText("h2", "home-card-title", "No exam dates yet"),
+      makeText("p", "home-card-meta", "Add them on a course page. Lecture then shows everything said about each exam."),
+    );
+    return;
+  }
+  const { course, group } = next;
+  const lectures = new Set(group.notes.map((note) => note.path)).size;
+  const name = document.createElement("div");
+  name.className = "home-exam-name";
+  name.append(makeText("span", "home-exam-title", group.name), makeText("span", "home-card-meta", course.name));
+  homeExam.append(name);
+  homeExam.append(
+    makeText(
+      "p",
+      "home-card-meta",
+      group.notes.length
+        ? `Your professor mentioned it ${group.notes.length} ${group.notes.length === 1 ? "time" : "times"}, in ${lectures} ${lectures === 1 ? "lecture" : "lectures"}.`
+        : "Nothing said about it yet.",
+    ),
+  );
+  const actions = document.createElement("div");
+  actions.className = "home-actions";
+  actions.append(makeButton("Practice test", "home-button light", notReadyYet));
+  if (group.notes.length) {
+    actions.append(
+      makeButton(`What was said`, "home-button", async () => {
+        await openCourse(course.path);
+        showCourseTab(true);
+      }),
+    );
+  }
+  homeExam.append(actions);
+}
+
+document.querySelector("#home-all-cards")!.addEventListener("click", () => setPage("cards"));
 
 // --- hiding the sidebar ---
 
@@ -383,6 +902,7 @@ function playTick() {
 // fires for both the Mark button and the ⌥⌘M hotkey
 listen<number>("mark-added", (event) => {
   markCount++;
+  addTimelineMark(event.payload);
   playTick();
   statusText.textContent = `Marked ${formatTime(event.payload)} (${markCount} ${markCount === 1 ? "mark" : "marks"})`;
 });
@@ -1461,6 +1981,7 @@ async function openLecture(path: string, jumpToLine?: number) {
     if (!coursePage.hidden) closeCourse();
     showTranscript(path, transcript);
     setSaveTo(placeOfLecture(path));
+    rememberLastLecture(path);
 
     if (jumpToLine !== undefined) {
       // a search result goes to that line, not where you left off
@@ -1511,6 +2032,7 @@ async function refreshLectureList() {
   await loadNameSuggestions(lectures);
   if (redraw !== newestRedraw) return;
   updateRecordInto();
+  if (page === "home") drawHomeSoon();
   // reading every lecture takes a moment, and a rename or a menu may have started meanwhile
   if (sidebarInUse()) {
     redrawWhenMenuCloses = true;
@@ -4870,9 +5392,10 @@ recordButton.addEventListener("click", async () => {
       saveToPickedByHand = false;
       startTime = Date.now();
       markCount = 0;
-      timer.textContent = "00:00";
+      timer.textContent = "0:00";
+      startTimeline();
       timerInterval = setInterval(() => {
-        timer.textContent = formatTime(Date.now() - startTime);
+        timer.textContent = clockTime(Date.now() - startTime);
       }, 250);
       statusText.textContent = "Recording. Press ⌥⌘M anytime to mark a moment";
       progressText.textContent = "";
@@ -5256,6 +5779,11 @@ setupBackButton.addEventListener("click", hideSetup);
 modelButton.addEventListener("click", () => {
   if (recordButton.classList.contains("recording")) return;
   showSetup(false);
+});
+// the gear stays lit while Settings is open
+new MutationObserver(() => modelButton.classList.toggle("on", !setup.hidden)).observe(setup, {
+  attributes: true,
+  attributeFilter: ["hidden"],
 });
 
 refreshModelStatus()

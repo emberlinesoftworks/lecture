@@ -19,6 +19,11 @@ Slides, math and audio
     (its source code is at https://github.com/pdeljanov/Symphonia)
   Tauri, the app framework: MIT License or Apache License 2.0
 
+Fonts
+  Bricolage Grotesque, by Mathieu Triay: SIL Open Font License 1.1
+  Figtree, by Erik Kennedy: SIL Open Font License 1.1
+    (their license texts ship with the app, in assets/fonts)
+
 Lecture also uses many smaller Rust and JavaScript libraries, each under its own open-source
 license. They're listed in Lecture's source code.
 

@@ -9,24 +9,41 @@
   font-weight: 300 800;
 }
 
+/* body text, headings stay Bricolage */
+@font-face {
+  font-family: "Figtree";
+  src: url("./assets/fonts/figtree.woff2") format("woff2");
+  font-weight: 300 900;
+}
+
 :root {
-  /* light by default, dark when the mac is in dark mode (see below) */
-  --bg: #fafafb;
+  /* light: paper white with the same ember, darker so it reads on white */
+  --bg: #f7f8fa;
+  --bg-sidebar: #eef0f4;
+  /* the current page or the open lecture in the sidebar */
+  --bg-selected: #ffffff;
   --bg-elevated: #ffffff;
-  --bg-elevated-2: #f1f2f4;
-  --line: #e3e5e8;
-  --line-strong: #cfd2d7;
-  --text: #16181d;
-  --text-muted: #5e636e;
-  --text-faint: #6b707a;
-  --accent: #e8501c;
-  --accent-hover: #d4461a;
-  --accent-hot: #c93c0c;
+  --bg-elevated-2: #eef1f5;
+  --line: #dfe3ea;
+  --line-strong: #c5cbd6;
+  --text: #141a26;
+  --text-muted: #4e586a;
+  --text-faint: #636d7e;
+  --accent: #c2410c;
+  --accent-hover: #a9380a;
+  --accent-hot: #b45309;
+  /* filled buttons, deep enough for white text in both modes */
+  --accent-fill: #c24a18;
+  --accent-fill-hover: #a83e12;
+  --accent-soft: rgb(194 65 12 / 0.1);
   --text-on-accent: #ffffff;
+  /* marks: the one thing on the timeline that isn't ember, so they're easy to spot */
+  --mark: #141a26;
+  --on-mark: #ffffff;
   --shadow-strength: 0.18;
 
-  --font-body: "Bricolage Grotesque", "Avenir Next", system-ui, sans-serif;
-  --font-display: var(--font-body);
+  --font-body: "Figtree", "Avenir Next", system-ui, sans-serif;
+  --font-display: "Bricolage Grotesque", "Avenir Next", system-ui, sans-serif;
 
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --sidebar-width: 272px;
@@ -39,18 +56,26 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #141518;
-    --bg-elevated: #1c1d21;
-    --bg-elevated-2: #26282d;
-    --line: #2a2c31;
-    --line-strong: #3a3d44;
-    --text: #ecedef;
-    --text-muted: #a1a5ad;
-    --text-faint: #8d9199;
-    --accent: #ff6a2e;
-    --accent-hover: #ff7d47;
-    --accent-hot: #ff8a5c;
-    --text-on-accent: #141518;
+    /* dark: night ink blues with ember, from the redesign */
+    --bg: #10151f;
+    --bg-sidebar: #0b0f17;
+    --bg-selected: #1a2232;
+    --bg-elevated: #151b27;
+    --bg-elevated-2: #1f2838;
+    --line: #252e3f;
+    --line-strong: #39445a;
+    --text: #eceff4;
+    --text-muted: #a7b1c2;
+    --text-faint: #8d98ac;
+    --accent: #ff7a3d;
+    --accent-hover: #ff8a52;
+    --accent-hot: #ffb547;
+    --accent-fill: #c24a18;
+    --accent-fill-hover: #d65a22;
+    --accent-soft: rgb(255 122 61 / 0.14);
+    --text-on-accent: #ffffff;
+    --mark: #f4f6fb;
+    --on-mark: #10151f;
     --shadow-strength: 1;
   }
 }
@@ -72,7 +97,7 @@ body {
 }
 
 ::selection {
-  background: var(--accent);
+  background: var(--accent-fill);
   color: var(--text-on-accent);
 }
 
@@ -118,7 +143,7 @@ button {
   padding: 0 12px 20px;
   overflow: hidden;
   border-right: 1px solid var(--line);
-  background: var(--bg-elevated);
+  background: var(--bg-sidebar);
 }
 
 .layout.collapsed .sidebar {
@@ -1089,26 +1114,126 @@ body.dragging-lecture * {
   line-height: 1.5;
 }
 
-/* which speech model is in use, pinned to the bottom of the sidebar */
-.model-button {
+/* --- the pages, above the folder tree --- */
+
+.side-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: calc(var(--sidebar-width) - 24px);
+  margin-top: -4px;
+}
+
+.side-nav .page-tab {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 9px;
+  font-size: 13.5px;
+  text-align: left;
+}
+
+.side-nav .page-tab svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  color: var(--text-faint);
+}
+
+.side-nav .page-tab[aria-current="page"] {
+  background: var(--bg-selected);
+  font-weight: 600;
+}
+
+.side-nav .page-tab[aria-current="page"] svg {
+  color: var(--accent);
+}
+
+.side-divider {
+  flex: none;
+  min-width: calc(var(--sidebar-width) - 48px);
+  height: 1px;
+  margin: -4px 4px;
+  background: var(--line);
+}
+
+/* the gear while Settings is open */
+.icon-button.on {
+  background: var(--bg-selected);
+  color: var(--accent);
+}
+
+/* --- Record a lecture, pinned to the bottom of the sidebar --- */
+
+.sidebar-foot {
   flex: none;
   min-width: calc(var(--sidebar-width) - 24px);
   /* reaches the sidebar's edges and bottom so the line above it goes all the way across */
   margin: 0 -12px -20px;
-  padding: 12px 24px 20px;
-  border: 0;
+  padding: 14px 12px 16px;
   border-top: 1px solid var(--line);
-  background: var(--bg-elevated);
-  color: var(--text-faint);
-  font-size: 12.5px;
-  text-align: left;
+}
+
+.record-lecture {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  width: 100%;
+  height: 44px;
+  border: 0;
+  border-radius: 12px;
+  background: linear-gradient(180deg, var(--accent-fill-hover), var(--accent-fill));
+  color: var(--text-on-accent);
+  font: inherit;
+  font-size: 14.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
   cursor: pointer;
-  transition: color 160ms var(--ease-out);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.22),
+    0 6px 18px -6px rgb(194 74 24 / 0.55);
+  transition: filter 140ms var(--ease-out);
+}
+
+/* a ring with a dot, the usual record sign, in white */
+.record-lecture .rec-dot {
+  box-sizing: border-box;
+  width: 16px;
+  height: 16px;
+  border: 2px solid rgb(255 255 255 / 0.92);
+  border-radius: 50%;
+  background: radial-gradient(circle, #fff 0 3px, transparent 3.5px);
+}
+
+/* while recording it turns into the time, in ember instead of a filled button */
+.record-lecture.live {
+  background: var(--accent-soft);
+  color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.record-lecture.live .rec-dot {
+  border-color: var(--accent);
+  background: radial-gradient(circle, var(--accent) 0 3px, transparent 3.5px);
+  animation: rec-blink 1.6s ease-in-out infinite;
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .model-button:hover {
-    color: var(--text);
+  .record-lecture:hover {
+    filter: brightness(1.08);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .record-lecture.live .rec-dot {
+    animation: none;
   }
 }
 
@@ -1335,7 +1460,7 @@ body.dragging-lecture * {
 
 .download-button {
   border: 1px solid var(--accent);
-  background: var(--accent);
+  background: var(--accent-fill);
   color: var(--text-on-accent);
   font-weight: 600;
 }
@@ -1359,7 +1484,7 @@ body.dragging-lecture * {
 
 @media (hover: hover) and (pointer: fine) {
   .download-button:not(:disabled):hover {
-    background: var(--accent-hover);
+    background: var(--accent-fill-hover);
   }
 
   .setup-back:not(:disabled):hover {
@@ -1686,7 +1811,7 @@ body.dragging-lecture * {
   width: 40px;
   height: 40px;
   border-radius: 50%;
-  background: var(--accent);
+  background: var(--accent-fill);
   color: var(--text-on-accent);
 }
 
@@ -1852,7 +1977,7 @@ body.dragging-lecture * {
   }
 
   .player-play:hover {
-    background: var(--accent-hover);
+    background: var(--accent-fill-hover);
   }
 
   .scrub-mark:hover::before {
@@ -3352,8 +3477,10 @@ body.dragging-lecture * {
   gap: 16px;
   height: 52px;
   padding: 0 16px 0 20px;
-  border-bottom: 1px solid var(--line);
-  background: var(--bg-elevated);
+  justify-content: flex-end;
+  /* empty most of the time now, so no line under it */
+  border-bottom: 1px solid transparent;
+  background: var(--bg);
   user-select: none;
   -webkit-user-select: none;
   transition: padding-left 280ms var(--ease-out);
@@ -3364,10 +3491,12 @@ body.dragging-lecture * {
   padding-left: 124px;
 }
 
-.page-tabs {
+.topbar .top-rec {
+  display: none;
+}
+
+.layout.collapsed .topbar .top-rec {
   display: flex;
-  gap: 4px;
-  margin-right: auto;
 }
 
 .page-tab {
@@ -3426,8 +3555,8 @@ body.dragging-lecture * {
 
 /* recording: solid, with the time, so you see it from any page */
 .rec-button.live {
-  border-color: var(--accent);
-  background: var(--accent);
+  border-color: var(--accent-fill);
+  background: var(--accent-fill);
   color: var(--text-on-accent);
 }
 
@@ -3449,6 +3578,9 @@ body.dragging-lecture * {
 }
 
 /* each page shows only its own part */
+body[data-page="home"] .playback,
+body[data-page="home"] .course-page,
+body[data-page="home"] .no-lecture,
 body[data-page="record"] .playback,
 body[data-page="record"] .course-page,
 body[data-page="cards"] .playback,
@@ -3464,8 +3596,27 @@ body[data-page="record"] .rec-button {
   visibility: hidden;
 }
 
-/* on the Lectures page the recorder is only its message line (exported, transcribing...) */
-body[data-page="lectures"] .recorder > :not(.status, .progress, .transcribe-bar) {
+/* on Home and the Lectures page the recorder is only its message line (exported, transcribing...) */
+body[data-page="lectures"] .recorder > :not(.status, .progress, .transcribe-bar),
+body[data-page="home"] .recorder > :not(.status, .progress, .transcribe-bar) {
+  display: none;
+}
+
+body[data-page="home"] .recorder {
+  flex-flow: column;
+  gap: 8px;
+  padding-top: 0;
+}
+
+body[data-page="home"] .status {
+  min-height: 0;
+  font-size: 13px;
+}
+
+body[data-page="home"] .status.hint,
+body[data-page="lectures"] .status.hint,
+body[data-page="home"] .status:empty,
+body[data-page="home"] .progress:empty {
   display: none;
 }
 
@@ -4012,4 +4163,671 @@ button.slide-stage:focus-visible {
 .lecture-row:has(.inline-input) .row-actions,
 .folder-header:has(.inline-input) .row-actions {
   display: none;
+}
+
+/* --- Home --- */
+
+.home-page {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  width: min(1040px, 100%);
+}
+
+.home-page[hidden],
+.toast[hidden] {
+  display: none;
+}
+
+.home-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 34px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.home-top {
+  display: grid;
+  grid-template-columns: minmax(0, 1.75fr) minmax(0, 1fr);
+  gap: 20px;
+}
+
+.home-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  padding: 24px 28px;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  background: var(--bg-elevated);
+}
+
+/* the one you're coming back to gets a little ember glow */
+.home-continue {
+  background:
+    radial-gradient(120% 140% at 0% 0%, var(--accent-soft), transparent 60%),
+    var(--bg-elevated);
+}
+
+.home-where {
+  color: var(--accent-hot);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.home-card-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 28px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  overflow-wrap: anywhere;
+}
+
+.home-card-meta {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.home-progress {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--bg-elevated-2);
+  overflow: hidden;
+}
+
+.home-progress span {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: linear-gradient(90deg, var(--accent), var(--accent-hot));
+}
+
+.home-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: auto;
+  padding-top: 4px;
+}
+
+.home-button {
+  height: 42px;
+  padding: 0 20px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.home-button.primary {
+  border-color: transparent;
+  background: var(--accent-fill);
+  color: var(--text-on-accent);
+  font-weight: 700;
+}
+
+.home-button.light {
+  border-color: transparent;
+  background: var(--text);
+  color: var(--bg);
+  font-weight: 700;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .home-button:hover {
+    background: var(--bg-elevated-2);
+  }
+
+  .home-button.primary:hover {
+    background: var(--accent-fill-hover);
+  }
+
+  .home-button.light:hover {
+    background: var(--text-muted);
+  }
+}
+
+.home-exam-label {
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.home-exam-name {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+.home-exam-title {
+  font-family: var(--font-display);
+  font-size: 40px;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  line-height: 1.05;
+}
+
+.home-recent-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.home-recent-head[hidden] {
+  display: none;
+}
+
+.home-recent-head h2 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 20px;
+  font-weight: 700;
+}
+
+.link-button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent-hot);
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.home-recent {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 16px;
+}
+
+.home-lecture {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--bg-elevated);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .home-lecture:hover {
+    border-color: var(--line-strong);
+  }
+}
+
+.home-lecture-title {
+  font-family: var(--font-display);
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+.home-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.home-chip {
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--bg-elevated-2);
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* notes and cards, the study things, in the blue that marks answers */
+.home-chip.notes-chip {
+  background: rgb(127 178 255 / 0.14);
+  color: #2f6fd1;
+}
+
+@media (prefers-color-scheme: dark) {
+  .home-chip.notes-chip {
+    color: #a9cbff;
+  }
+}
+
+/* small windows: the two cards stack */
+@media (max-width: 900px) {
+  .home-top {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* --- a short note at the bottom, like "Not ready yet" --- */
+
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: 28px;
+  z-index: 50;
+  margin: 0;
+  padding: 10px 18px;
+  border-radius: 12px;
+  background: var(--text);
+  color: var(--bg);
+  font-size: 13.5px;
+  font-weight: 600;
+  transform: translateX(-50%);
+  box-shadow: 0 12px 32px rgb(0 0 0 / calc(0.4 * var(--shadow-strength)));
+}
+
+/* --- the Record page: big clock, the class so far as a timeline, Mark and Stop --- */
+
+body[data-page="record"] .recorder {
+  align-items: stretch;
+  gap: 28px;
+  width: min(1040px, 100%);
+  padding-top: 0;
+}
+
+.rec-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  min-height: 32px;
+}
+
+.rec-pill {
+  display: none;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-hot);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.recording-active .rec-pill {
+  display: inline-flex;
+}
+
+.rec-pill-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: rec-blink 1.6s ease-in-out infinite;
+}
+
+/* Save to as a chip */
+body[data-page="record"] .record-into {
+  height: 32px;
+  padding: 0 4px 0 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+}
+
+body[data-page="record"] .record-into select {
+  border: 0;
+  background-color: transparent;
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* while it's recording the place can't change, so it reads as plain text */
+body[data-page="record"] .record-into select:disabled {
+  opacity: 1;
+  padding-right: 12px;
+  background-image: none;
+}
+
+.rec-clock {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 24px;
+}
+
+body[data-page="record"] .timer {
+  font-size: clamp(72px, 10vw, 112px);
+  font-weight: 700;
+  font-stretch: 100%;
+  line-height: 0.9;
+  letter-spacing: -0.04em;
+  color: var(--text);
+}
+
+body[data-page="record"] .recording-active .timer,
+body[data-page="record"].recording-active .timer {
+  color: var(--text);
+}
+
+body[data-page="record"] .meter {
+  align-items: flex-end;
+  height: 40px;
+  margin-bottom: 8px;
+}
+
+body[data-page="record"] .meter span {
+  width: 4px;
+  transform-origin: bottom;
+}
+
+/* the class so far */
+.rec-timeline {
+  position: relative;
+  padding: 36px 22px 14px;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: var(--bg-elevated);
+}
+
+.rec-wave {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 96px;
+}
+
+.rec-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.rec-pin {
+  position: absolute;
+  top: -30px;
+  bottom: -6px;
+  left: 0;
+  width: 2px;
+  margin-left: -1px;
+  border-radius: 1px;
+  background: var(--mark);
+  pointer-events: none;
+}
+
+.rec-pin-time {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px 2px 6px;
+  border-radius: 6px;
+  background: var(--mark);
+  color: var(--on-mark);
+  font-size: 11.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  transform: translateX(-50%);
+  box-shadow: 0 4px 14px -4px rgb(0 0 0 / calc(0.6 * var(--shadow-strength)));
+}
+
+/* the same bookmark as the Mark button */
+.rec-pin-time::before {
+  content: "";
+  width: 7px;
+  height: 9px;
+  background: currentColor;
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 72%, 0 100%);
+}
+
+/* too close to the last label: just the line, and the label it's near counts it */
+.rec-pin.crowded .rec-pin-time {
+  display: none;
+}
+
+/* and its line starts under the labels so it doesn't cut through the one it's counted in */
+.rec-pin.crowded {
+  top: -6px;
+}
+
+/* a new mark drops in with a ring around it */
+.rec-pin.new .rec-pin-time {
+  animation: pin-drop 420ms var(--ease-out);
+}
+
+.rec-pin.new::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 50%;
+  width: 22px;
+  height: 22px;
+  margin-left: -11px;
+  border: 2px solid var(--mark);
+  border-radius: 50%;
+  animation: pin-ring 800ms var(--ease-out) forwards;
+}
+
+@keyframes pin-drop {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -10px) scale(0.85);
+  }
+}
+
+@keyframes pin-ring {
+  from {
+    opacity: 0.8;
+    transform: scale(0.4);
+  }
+  to {
+    opacity: 0;
+    transform: scale(2.2);
+  }
+}
+
+/* how many marks so far, next to Recording */
+.rec-marks {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 999px;
+  background: var(--mark);
+  color: var(--on-mark);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.rec-marks[hidden] {
+  display: none;
+}
+
+.rec-marks svg {
+  width: 13px;
+  height: 13px;
+  fill: currentColor;
+}
+
+.rec-ticks {
+  position: relative;
+  height: 16px;
+  margin-top: 10px;
+  color: var(--text-faint);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.rec-tick {
+  position: absolute;
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+
+/* 0:00 lines up with the start, and "now" can't hang off the right edge */
+.rec-tick:first-child {
+  transform: none;
+}
+
+.rec-tick.now {
+  color: var(--accent-hot);
+  font-weight: 700;
+  transform: translateX(-100%);
+}
+
+.rec-timeline-empty {
+  display: none;
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  place-content: center;
+  padding: 0 24px;
+  color: var(--text-faint);
+  font-size: 13.5px;
+  text-align: center;
+}
+
+.rec-timeline.empty .rec-wave,
+.rec-timeline.empty .rec-ticks {
+  visibility: hidden;
+}
+
+.rec-timeline.empty .rec-timeline-empty {
+  display: grid;
+}
+
+.rec-timeline.empty {
+  border-style: dashed;
+  background: transparent;
+}
+
+/* Mark and Stop (Record before class) */
+.rec-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+body[data-page="record"] .record,
+body[data-page="record"] .mark-button {
+  height: 52px;
+  padding: 0 24px;
+  border-radius: 14px;
+  font-family: var(--font-body);
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0;
+}
+
+/* before class, Record is the one filled button */
+body[data-page="record"] .record:not(.recording) {
+  border-color: transparent;
+  background: linear-gradient(180deg, var(--accent-fill-hover), var(--accent-fill));
+  color: #ffffff;
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.22);
+}
+
+body[data-page="record"] .record:not(.recording) .dot {
+  background: #ffffff;
+}
+
+/* during class, Mark is the filled one and Stop sits next to it */
+body[data-page="record"] .record.recording {
+  border-color: var(--line-strong);
+  background: var(--bg-elevated);
+  box-shadow: none;
+}
+
+body[data-page="record"] .record.recording .dot {
+  width: 12px;
+  height: 12px;
+  background: var(--text);
+  animation: none;
+}
+
+body[data-page="record"] .mark-button {
+  border: 0;
+  background: linear-gradient(180deg, var(--accent-fill-hover), var(--accent-fill));
+  color: #ffffff;
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.22);
+}
+
+body[data-page="record"] .mark-button svg {
+  width: 16px;
+  height: 16px;
+  fill: currentColor;
+}
+
+body[data-page="record"] .mark-button kbd {
+  border: 0;
+  background: none;
+  color: inherit;
+  opacity: 0.8;
+  font-size: 12.5px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  body[data-page="record"] .mark-button:hover,
+  body[data-page="record"] .record:not(.recording):hover {
+    filter: brightness(1.08);
+  }
+}
+
+body[data-page="record"] .status,
+body[data-page="record"] .record-policy {
+  max-width: none;
+  text-align: left;
+}
+
+body[data-page="record"] .progress {
+  margin: -16px 0 0;
+}
+
+.mark-button svg {
+  display: none;
+}
+
+body[data-page="record"] .mark-button svg {
+  display: block;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rec-pill-dot {
+    animation: none;
+  }
+
+  .rec-pin.new .rec-pin-time,
+  .rec-pin.new::after {
+    animation: none;
+  }
+}
+
+/* Import sits next to Record as the quieter choice, same size */
+body[data-page="record"] .import-button {
+  height: 52px;
+  padding: 0 22px;
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-size: 15px;
+  font-weight: 600;
 }
