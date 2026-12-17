@@ -143,12 +143,13 @@ let meterInterval: number | undefined;
 const meterBars: HTMLSpanElement[] = [];
 
 // turns milliseconds into 03:25 (or 1:03:25 once it passes an hour)
+// "0:38", "8:07", "1:02:15"
 function formatTime(milliseconds: number) {
-  const totalSeconds = Math.floor(milliseconds / 1000);
+  const totalSeconds = Math.max(0, Math.floor(milliseconds / 1000));
   const hours = Math.floor(totalSeconds / 3600);
-  const minutes = String(Math.floor(totalSeconds / 60) % 60).padStart(2, "0");
+  const minutes = Math.floor(totalSeconds / 60) % 60;
   const seconds = String(totalSeconds % 60).padStart(2, "0");
-  return hours > 0 ? `${hours}:${minutes}:${seconds}` : `${minutes}:${seconds}`;
+  return hours > 0 ? `${hours}:${String(minutes).padStart(2, "0")}:${seconds}` : `${minutes}:${seconds}`;
 }
 
 // "8 min", "1 hr 12 min", or "40 sec" for a really short one
@@ -511,11 +512,13 @@ new MutationObserver(updateRecorderSize).observe(recordButton, { attributes: tru
 // --- pages: Lectures, Flashcards, and Record (the REC button) ---
 // the lecture that's open stays open while you go to another page
 
-type Page = "home" | "lectures" | "cards" | "record";
+type Page = "home" | "lectures" | "cards" | "record" | "tests" | "focus";
 let page: Page = "home";
 const noLecture = document.querySelector<HTMLElement>("#no-lecture")!;
 const decksPage = document.querySelector<HTMLElement>("#decks-page")!;
 const homePage = document.querySelector<HTMLElement>("#home-page")!;
+const testsPage = document.querySelector<HTMLElement>("#tests-page")!;
+const focusPage = document.querySelector<HTMLElement>("#focus-page")!;
 const pageTabs = [...document.querySelectorAll<HTMLButtonElement>(".page-tab")];
 const recButton = document.querySelector<HTMLButtonElement>("#rec-button")!;
 const recLabel = document.querySelector<HTMLElement>("#rec-label")!;
@@ -535,8 +538,10 @@ function setPage(next: Page) {
   // (a recording finishing or an import can switch pages while it's open)
   const full = document.querySelector<HTMLElement>("#slide-full");
   if (full && !full.hidden) closeFullSlide();
+  const changing = next !== page;
   page = next;
   document.body.dataset.page = next;
+  if (changing) carryMessageToPage();
   for (const tab of pageTabs) {
     if (tab.dataset.page === next) tab.setAttribute("aria-current", "page");
     else tab.removeAttribute("aria-current");
@@ -550,6 +555,10 @@ function setPage(next: Page) {
   if (next === "cards") drawDecks();
   homePage.hidden = next !== "home";
   if (next === "home") drawHome();
+  testsPage.hidden = next !== "tests";
+  if (next === "tests") drawTests();
+  focusPage.hidden = next !== "focus";
+  if (next === "focus") drawFocus();
   if (next === "record") drawTimeline();
   updateRecorderSize();
   updateBackToPlaying();
@@ -603,23 +612,93 @@ let toastTimer = 0;
 let homeDrawn = 0;
 
 // a short note at the bottom that goes away by itself
-function showToast(text: string) {
+function showToast(text: string, milliseconds = 2600) {
   toast.textContent = text;
   toast.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => (toast.hidden = true), 2600);
+  toastTimer = window.setTimeout(() => (toast.hidden = true), milliseconds);
 }
 
-// the Record page's "Press Record when class starts" isn't news anywhere else, so Home and the
-// Lectures page leave it out. what a job says (transcribing, exported) still shows there
+// --- the line under Record: what's going on right now ---
+// the Record page's "Press Record when class starts" isn't news anywhere else, so other pages
+// leave it out. a message that's done ("Moved to the Trash", "Exported…") goes back to the
+// usual line after a few seconds. before (Dec 17) it stayed until something else replaced it,
+// so it followed you from page to page. on Home, Practice tests and Focus topics it shows as
+// a note at the bottom instead of over the page
+
+const IDLE_LINE = "Press Record when class starts. ⌥⌘M marks a moment from any app.";
+const RECORDING_LINE = "Recording. Press ⌥⌘M anytime to mark a moment";
+// how long a finished message stays
+const MESSAGE_MS = 8000;
+let messageTimer = 0;
+let messageSetAt = 0;
+
+// something is still happening, so its words stay up: recording is fine to fade back to its
+// own line, but transcribing, importing and the mic warning aren't
+function statusIsBusy() {
+  const text = statusText.textContent ?? "";
+  return (
+    statusText.classList.contains("warning") ||
+    !transcribeBar.hidden ||
+    importing ||
+    /(\.\.\.|…)$/.test(text.trim())
+  );
+}
+
+function statusIsUsualLine() {
+  const text = statusText.textContent ?? "";
+  return text === "" || text === IDLE_LINE || text === RECORDING_LINE || /Press Record when class starts/.test(text);
+}
+
+function backToUsualLine() {
+  statusText.textContent = recordButton.classList.contains("recording") ? RECORDING_LINE : IDLE_LINE;
+}
+
+// pages where the line sits over the page itself
+function messagesAsNotes() {
+  return page === "home" || page === "tests" || page === "focus";
+}
+
 new MutationObserver(() => {
-  statusText.classList.toggle("hint", /Press Record when class starts/.test(statusText.textContent ?? ""));
+  const text = statusText.textContent ?? "";
+  statusText.classList.toggle("hint", /Press Record when class starts/.test(text));
+  clearTimeout(messageTimer);
+  if (statusIsUsualLine()) {
+    statusText.classList.remove("as-note");
+    return;
+  }
+  messageSetAt = Date.now();
+  const busy = statusIsBusy();
+  statusText.classList.toggle("as-note", !busy && messagesAsNotes());
+  if (!busy && messagesAsNotes()) showToast(text, 5000);
+  messageTimer = window.setTimeout(() => {
+    if ((statusText.textContent ?? "") === text && !statusIsBusy()) backToUsualLine();
+  }, MESSAGE_MS);
 }).observe(statusText, { childList: true, characterData: true, subtree: true });
 statusText.classList.toggle("hint", /Press Record when class starts/.test(statusText.textContent ?? ""));
+
+// going to another page: a finished message from a moment ago comes along as a note, an older
+// one is already done
+function carryMessageToPage() {
+  if (statusIsUsualLine() || statusIsBusy()) return;
+  const text = statusText.textContent ?? "";
+  if (Date.now() - messageSetAt < 3000) {
+    // just said, like "Transcript ready" as a finished recording opens its lecture. the
+    // Lectures and Record pages show the line, it fades there on its own
+    if (!messagesAsNotes()) return;
+    showToast(text, 4000);
+  }
+  backToUsualLine();
+}
 
 // for the buttons that are there but don't do anything yet
 function notReadyYet() {
   showToast("Not ready yet, coming in 1.0");
+}
+
+// for the ones on the roadmap after 1.0 (1.1), or not given a version yet (soon)
+function notReadyUntil(when: string) {
+  return () => showToast(`Not ready yet, coming ${when}`);
 }
 
 // the last lecture you opened, by file name like the listening spots, so moving it doesn't lose it
@@ -793,10 +872,10 @@ function drawRecent(lectures: LectureSummary[], ready: (Awaited<ReturnType<typeo
 }
 
 // the next exam with a date in any course, and how many times it was mentioned
-async function drawNextExam() {
-  const drawing = homeDrawn;
+// the closest exam with a date, across every course
+async function findNextExam() {
   const courses = places.filter((place) => place.course);
-  const found: { course: Place; group: ExamGroup }[] = [];
+  const found: { course: Place; group: ExamGroup; groups: ExamGroup[] }[] = [];
   await Promise.all(
     courses.map(async (course) => {
       try {
@@ -805,17 +884,22 @@ async function drawNextExam() {
           today: todayString(),
           minutesBehindUtc: new Date().getTimezoneOffset(),
         });
-        for (const group of groups) if (!group.past && group.date) found.push({ course, group });
+        for (const group of groups) if (!group.past && group.date) found.push({ course, group, groups });
       } catch {
         // a course it can't read just doesn't count
       }
     }),
   );
+  found.sort((a, b) => (a.group.date ?? "").localeCompare(b.group.date ?? ""));
+  return found[0] ?? null;
+}
+
+async function drawNextExam() {
+  const drawing = homeDrawn;
+  const next = await findNextExam();
   if (drawing !== homeDrawn || page !== "home") return;
 
   homeExam.replaceChildren(makeText("span", "home-exam-label", "Next exam"));
-  found.sort((a, b) => (a.group.date ?? "").localeCompare(b.group.date ?? ""));
-  const next = found[0];
   if (!next) {
     homeExam.append(
       makeText("h2", "home-card-title", "No exam dates yet"),
@@ -840,7 +924,7 @@ async function drawNextExam() {
   );
   const actions = document.createElement("div");
   actions.className = "home-actions";
-  actions.append(makeButton("Practice test", "home-button light", notReadyYet));
+  actions.append(makeButton("Practice test", "home-button light", () => openTests("exam")));
   if (group.notes.length) {
     actions.append(
       makeButton(`What was said`, "home-button", async () => {
@@ -927,6 +1011,7 @@ function showTranscript(audioPath: string, transcript: Transcript) {
   mathLines = null;
   spokenLine = -1;
   examNotesBox.hidden = true;
+  shownExamNotes = [];
   drawLines(transcript);
   transcriptList.scrollTop = 0;
   following = true;
@@ -946,6 +1031,10 @@ function showTranscript(audioPath: string, transcript: Transcript) {
 
   showLectureName(transcript.title);
   lectureWhen.textContent = formatDate(whenWasClass(audioPath));
+  lectureLength.textContent = "";
+  shownExamNotes = [];
+  showLectureWhere();
+  showLectureChips();
   player.src = convertFileSrc(audioPath);
   scrubber.value = "0";
   updateScrubFill();
@@ -1070,7 +1159,9 @@ function drawLines(transcript: Transcript) {
     lineButtons[range.first_line]?.classList.add("marked");
     lineButtons[range.first_line]?.setAttribute("title", `You marked this at ${formatTime(range.mark_ms)}`);
   }
+  tagLines();
   drawScrubMarks();
+  showLectureChips();
 
   // done fixing that line: it goes back to math once the new math is worked out
   if (wordsChanged) {
@@ -1202,6 +1293,8 @@ function examTags(note: { not_on_exam: boolean; on_exam: boolean; date: boolean;
 }
 
 const examNotesBox = document.querySelector<HTMLElement>("#exam-notes")!;
+// what the open lecture said about the exam, for the tags on its lines and the flags on the bar
+let shownExamNotes: ExamNote[] = [];
 const examNotesToggle = document.querySelector<HTMLButtonElement>("#exam-notes-toggle")!;
 const examNotesCount = document.querySelector<HTMLElement>("#exam-notes-count")!;
 const examNotesList = document.querySelector<HTMLOListElement>("#exam-notes-list")!;
@@ -1226,6 +1319,10 @@ async function loadExamNotes(path: string) {
 }
 
 function showExamNotes(notes: ExamNote[]) {
+  shownExamNotes = notes;
+  tagLines();
+  drawScrubMarks();
+  showLectureChips();
   examNotesBox.hidden = notes.length === 0;
   examNotesCount.textContent = String(notes.length);
   examNotesList.replaceChildren(
@@ -1330,6 +1427,9 @@ function openLineMenu(anchor: HTMLElement, index: number) {
   }
   if (lectureCourse) {
     item("Add to exam notes", () => chooseExamFor(anchor, index));
+  }
+  if (proNames) {
+    item("Make a flashcard from this", () => openCardPopup(anchor, index));
   }
   fixPopup.replaceChildren(buttons);
   fixPopup.hidden = false;
@@ -1725,6 +1825,91 @@ function openFixPopup(word: HTMLElement, line: number, fix: number, heard: strin
   changeBack.focus();
 }
 
+// --- Make card: a flashcard of your own from a line of the transcript (Pro) ---
+// the answer starts as what was said, you write the question. it's linked to that moment
+
+function openCardPopup(anchor: HTMLElement, index: number) {
+  const segment = segments[index];
+  if (!segment) return;
+  const path = currentPath;
+  closeFixPopup();
+  stopFollowing();
+  fixPopupWord = anchor;
+  fixPopupScroll = transcriptList.scrollTop;
+
+  const form = document.createElement("form");
+  form.className = "word-popup card-popup";
+  form.append(makeText("strong", "card-popup-title", "New flashcard"));
+
+  const question = document.createElement("input");
+  question.type = "text";
+  question.placeholder = "What should the card ask?";
+  question.maxLength = 600;
+  const questionLabel = document.createElement("label");
+  questionLabel.append(makeText("span", "", "Question"), question);
+
+  const answer = document.createElement("textarea");
+  answer.rows = 3;
+  answer.maxLength = 600;
+  // the words as they were said, not the math version, so nothing gets lost
+  answer.value = segment.text.trim();
+  const answerLabel = document.createElement("label");
+  answerLabel.append(makeText("span", "", "Answer"), answer);
+
+  const lecture = allLectures.find((other) => other.path === path);
+  const where = makeText("p", "fix-heard", `Goes in ${lecture ? lectureName(lecture) : "this lecture"}, linked to ${formatTime(segment.start_ms)}`);
+
+  const add = document.createElement("button");
+  add.type = "submit";
+  add.className = "download-button";
+  add.textContent = "Add card";
+  const buttons = document.createElement("div");
+  buttons.className = "fix-buttons";
+  buttons.append(makeButton("Cancel", "text-button", closeFixPopup), add);
+  form.append(questionLabel, answerLabel, where, buttons);
+
+  // ⌘Return adds it from either box
+  form.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && event.metaKey) {
+      event.preventDefault();
+      form.requestSubmit();
+    }
+  });
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!question.value.trim()) {
+      where.textContent = "Write a question first";
+      question.focus();
+      return;
+    }
+    if (!answer.value.trim()) {
+      where.textContent = "The answer can't be empty";
+      answer.focus();
+      return;
+    }
+    add.disabled = true;
+    try {
+      await invoke("plugin:lecture-pro|add_my_card", {
+        path,
+        front: question.value,
+        back: answer.value,
+        at: Math.floor(segment.start_ms / 1000),
+      });
+      closeFixPopup();
+      showToast("Added to this lecture's flashcards");
+      if (path === currentPath) loadFlashcards(path);
+    } catch (error) {
+      where.textContent = String(error);
+      add.disabled = false;
+    }
+  });
+
+  fixPopup.replaceChildren(form);
+  fixPopup.hidden = false;
+  placePopup(anchor.getBoundingClientRect());
+  question.focus();
+}
+
 function closeFixPopup() {
   fixPopup.hidden = true;
   fixPopupWord?.classList.remove("active");
@@ -1814,7 +1999,7 @@ function followAgain() {
 
 // only over the transcript: Notes and the other pages have nothing to scroll back to
 function updateBackToPlaying() {
-  backToPlaying.hidden = following || player.paused || currentLine < 0 || view !== "transcript" || page !== "lectures";
+  backToPlaying.hidden = following || player.paused || currentLine < 0 || transcriptList.hidden || page !== "lectures";
 }
 
 // only things you do count, the smooth scrolling the app does itself doesn't
@@ -1897,6 +2082,7 @@ function drawScrubMarks() {
     const tick = document.createElement("button");
     tick.type = "button";
     tick.className = "scrub-mark";
+    tick.innerHTML = svgIcon('<path d="M6 3h8v14l-4-3-4 3z" />');
     tick.style.left = `${(startMs / durationMs) * 100}%`;
     tick.setAttribute("aria-label", `Play your mark at ${formatTime(startMs)}`);
     tick.title = `Your mark, ${formatTime(startMs)}`;
@@ -1907,6 +2093,21 @@ function drawScrubMarks() {
     scrubMarks.append(tick);
   }
 
+  // amber flags where the professor talked about the exam
+  for (const note of shownExamNotes) {
+    const startMs = segments[note.first_line]?.start_ms ?? note.start_ms;
+    const flag = document.createElement("button");
+    flag.type = "button";
+    flag.className = "scrub-exam";
+    flag.style.left = `${Math.min(100, (startMs / durationMs) * 100)}%`;
+    flag.setAttribute("aria-label", `Play what was said about the exam at ${formatTime(startMs)}`);
+    flag.title = `About the exam, ${formatTime(startMs)}`;
+    flag.innerHTML = svgIcon('<path d="M5 17V3.5M5 4h9l-2 3.5 2 3.5H5" />');
+    flag.addEventListener("click", () => {
+      if (segments[note.first_line]) playFrom(note.first_line);
+    });
+    scrubMarks.append(flag);
+  }
 }
 
 playButton.addEventListener("click", togglePlaying);
@@ -1986,6 +2187,8 @@ async function openLecture(path: string, jumpToLine?: number) {
     if (jumpToLine !== undefined) {
       // a search result goes to that line, not where you left off
       resumeSpot = false;
+      // in a narrow window on Notes or Slides, the line would be on a tab you can't see
+      if (!sideBySide && view !== "transcript") showView("transcript");
       lineButtons[jumpToLine]?.scrollIntoView({ block: "center" });
       playFrom(jumpToLine);
     }
@@ -2052,6 +2255,9 @@ async function refreshLectureList() {
   sidebarEmpty.hidden = lectures.length > 0 || places.length > 0 || !searchResults.hidden;
   recordPolicy.hidden = lectures.length > 0 || recordButton.classList.contains("recording");
   highlightOpenLecture();
+  // the open lecture may have moved, and a course page's count may have changed
+  showLectureWhere();
+  if (!coursePage.hidden) showCourseCount();
 }
 
 // --- suggested names (Lecture Pro) ---
@@ -2466,8 +2672,16 @@ const lectureNotes = document.querySelector<HTMLElement>("#lecture-notes")!;
 const notesBody = document.querySelector<HTMLElement>("#notes-body")!;
 const noteStyleButtons = [...document.querySelectorAll<HTMLButtonElement>(".note-styles [data-style]")];
 
-type View = "transcript" | "notes" | "slides";
+type View = "transcript" | "notes" | "cards" | "slides";
 let view: View = "transcript";
+const cardsTab = viewSwitch.querySelector<HTMLButtonElement>('[data-view="cards"]')!;
+const transcriptTab = viewSwitch.querySelector<HTMLButtonElement>('[data-view="transcript"]')!;
+const cardsTabCount = document.querySelector<HTMLElement>("#cards-tab-count")!;
+const railCards = document.querySelector<HTMLElement>("#rail-cards")!;
+// with room, the transcript and the rail (Notes, Flashcards, Slides) sit side by side.
+// in a narrow window it's one at a time, with Transcript as the first tab
+const SIDE_BY_SIDE_WIDTH = 860;
+let sideBySide = false;
 let noteStyle: NoteStyle = "short";
 let openNotes: LectureNotes | null = null;
 // "path|style" → how far along, or why it's waiting
@@ -2481,13 +2695,18 @@ const writingKey = (path: string, style: NoteStyle) => `${path}|${style}`;
 
 async function loadLectureNotes(path: string) {
   openNotes = null;
-  // Transcript and Slides are for everyone, Notes comes with Pro
+  // Transcript and Slides are for everyone, Notes and Flashcards come with Pro
   viewSwitch.hidden = false;
   notesTab.hidden = !proNames;
+  cardsTab.hidden = !proNames;
   if (!proNames) {
-    if (view === "notes") showView("transcript");
+    cardsTabCount.textContent = "";
+    if (view === "notes" || view === "cards") showView("transcript");
+    else if (sideBySide) showView(view);
     return;
   }
+  // Pro wasn't known yet when the rail picked a tab, so it may be on Slides instead of the one you use
+  if (sideBySide && view !== railChoice()) showView(railChoice());
   loadFlashcards(path);
   checkTooLong(path);
   try {
@@ -2502,24 +2721,72 @@ async function loadLectureNotes(path: string) {
   drawNotes();
 }
 
+// what the rail can show: Notes and Flashcards are Pro, Slides is for everyone
+function railViews(): View[] {
+  return proNames ? ["notes", "cards", "slides"] : ["slides"];
+}
+
+// the rail tab you picked last, kept between launches
+function railChoice(): View {
+  let saved: string | null = null;
+  try {
+    saved = localStorage.getItem("railView");
+  } catch {
+    // nowhere to keep it, the first tab it is
+  }
+  const views = railViews();
+  return views.includes(saved as View) ? (saved as View) : views[0];
+}
+
 function showView(next: View) {
+  // side by side the transcript is always showing, so the tabs are only for the rail
+  if (sideBySide && (next === "transcript" || !railViews().includes(next))) next = railChoice();
+  // a Pro tab with no Pro (or not known yet) goes back to the transcript
+  if (!sideBySide && next !== "transcript" && !railViews().includes(next)) next = "transcript";
   view = next;
   for (const tab of viewSwitch.querySelectorAll<HTMLButtonElement>("[data-view]")) {
     tab.setAttribute("aria-selected", String(tab.dataset.view === next));
   }
-  transcriptList.hidden = next !== "transcript";
+  transcriptTab.hidden = sideBySide;
+  transcriptList.hidden = !sideBySide && next !== "transcript";
   lectureNotes.hidden = next !== "notes";
+  railCards.hidden = next !== "cards";
   lectureSlides.hidden = next !== "slides";
+  playback.classList.toggle("side-by-side", sideBySide);
   if (next !== "slides") closeFullSlide();
   if (next === "notes") drawNotes();
+  if (next === "cards") drawRailCards();
   if (next === "slides") drawSlides();
   updateBackToPlaying();
 }
 
 viewSwitch.addEventListener("click", (event) => {
   const tab = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-view]");
-  if (tab) showView(tab.dataset.view as View);
+  if (!tab) return;
+  const picked = tab.dataset.view as View;
+  if (picked !== "transcript") {
+    try {
+      localStorage.setItem("railView", picked);
+    } catch {
+      // it just won't be remembered
+    }
+  }
+  showView(picked);
 });
+
+// goes side by side (or back) as the window or the sidebar changes size. a hidden lecture
+// measures 0 wide, which isn't a real size, so that's left alone
+new ResizeObserver(() => {
+  const width = playback.clientWidth;
+  if (width === 0) return;
+  const fits = width >= SIDE_BY_SIDE_WIDTH;
+  if (fits === sideBySide) return;
+  sideBySide = fits;
+  // getting narrow goes back to the transcript, the rail is a tab away
+  showView(fits ? railChoice() : "transcript");
+  // the playing line may have moved while the columns changed
+  if (following) lineButtons[currentLine]?.scrollIntoView({ block: "center" });
+}).observe(playback);
 
 for (const button of noteStyleButtons) {
   button.addEventListener("click", () => {
@@ -2706,6 +2973,8 @@ async function drawSlide() {
   // as big as fits in the tab with the buttons still showing, sharp on a retina screen
   const size = page.getViewport({ scale: 1 });
   const width = slidesView.clientWidth || 640;
+  // so the size watcher below doesn't draw it a second time
+  slideWidthDrawn = slidesView.clientWidth;
   const controls = slidesView.querySelector<HTMLElement>(".slide-controls")!.offsetHeight + 14;
   // with the lines said under it, the slide leaves room for a few of them
   const room = lectureSlides.clientHeight - 32 - controls;
@@ -2981,6 +3250,17 @@ window.addEventListener("resize", () => {
     drawFullSlide();
   }, 150);
 });
+
+// the rail changes width without the window changing (the sidebar, going side by side), so the
+// slide watches its own width. only a real change redraws it, a redraw blanks it for a moment
+let slideWidthDrawn = 0;
+new ResizeObserver(() => {
+  const width = slidesView.clientWidth;
+  if (width === 0 || Math.abs(width - slideWidthDrawn) < 2) return;
+  slideWidthDrawn = width;
+  clearTimeout(slideResize);
+  slideResize = window.setTimeout(drawSlide, 150);
+}).observe(slidesView);
 
 // Add slides and Replace pick a PDF with the Mac's open panel
 document.querySelector("#slides-add")!.addEventListener("click", () => slidesInput.click());
@@ -3323,7 +3603,11 @@ async function flagNotes(path: string, style: NoteStyle, notes: string) {
   if (path !== currentPath || style !== noteStyle || view !== "notes") return;
   const items = notesBody.querySelectorAll<HTMLElement>(".notes-points li");
   missing.forEach((numbers, index) => {
-    if (numbers.length > 0) items[index]?.append(numberWarning(numbers));
+    if (numbers.length === 0) return;
+    const warning = numberWarning(numbers);
+    // rewriting just that point from what was said comes in 1.0
+    warning.append(" ", makeButton("Fix this", "fix-this", notReadyYet));
+    items[index]?.append(warning);
   });
 }
 
@@ -3379,6 +3663,16 @@ function noteText(line: string): Node[] {
       const math = document.createElement("span");
       math.className = "notes-math";
       math.innerHTML = temml.renderToString(match[1], { throwOnError: false });
+      // a comma or period right after the math stays on its line instead of starting the next one
+      const after = text.slice(match.index + match[0].length).match(/^[,.;:!?)\]]+/)?.[0];
+      if (after) {
+        const glued = document.createElement("span");
+        glued.className = "math-glue";
+        glued.append(math, after);
+        nodes.push(glued);
+        from = match.index + match[0].length + after.length;
+        continue;
+      }
       nodes.push(math);
     } else {
       const secs = Number(match[2]) * 60 + Number(match[3]);
@@ -3400,6 +3694,17 @@ function noteText(line: string): Node[] {
   const rest = text.slice(from);
   if (rest.trim() !== "." || from === 0) nodes.push(document.createTextNode(rest));
   return nodes;
+}
+
+// a card side that's only math, like $\frac{9}{2}$, is drawn full size. inside a line of text a
+// fraction comes out tiny
+function cardText(text: string): Node[] {
+  const only = text.trim().match(/^\$([^$]+)\$$/);
+  if (!only) return noteText(text);
+  const math = document.createElement("span");
+  math.className = "notes-math card-math";
+  math.innerHTML = temml.renderToString(only[1], { displayMode: true, throwOnError: false });
+  return [math];
 }
 
 listen<[string, NoteStyle, number]>("notes-progress", (event) => {
@@ -3442,12 +3747,15 @@ listen<[string, NoteStyle, string]>("notes-stopped", (event) => {
 // made only when you ask (Make flashcards). one card at a time: click it (or Space) to flip,
 // arrows to go through the deck. the back has the time it was said, to hear it
 
-type Card = { front: string; back: string; at: number | null };
+// mine: a card you made yourself from a line (Make card)
+type Card = { front: string; back: string; at: number | null; mine?: boolean };
 
 const lectureCards = document.querySelector<HTMLElement>("#lecture-cards")!;
 const cardsBody = document.querySelector<HTMLElement>("#cards-body")!;
 
 let deck: Card[] | null = null;
+// still asking Pro for the deck, so "No flashcards yet" doesn't flash up first
+let deckLoading = false;
 let cardNumber = 0;
 let showingBack = false;
 // path → how far along, or why it's waiting
@@ -3457,15 +3765,20 @@ const cardsTrouble = new Map<string, string>();
 
 async function loadFlashcards(path: string) {
   deck = null;
+  deckLoading = true;
   cardNumber = 0;
   showingBack = false;
+  // the last lecture's cards come off the Flashcards tab right away
+  drawRailCards();
   try {
     const cards = await invoke<Card[] | null>("plugin:lecture-pro|lecture_flashcards", { path });
     if (path !== currentPath) return;
     deck = cards && cards.length > 0 ? cards : null;
   } catch {
+    if (path !== currentPath) return;
     deck = null;
   }
+  deckLoading = false;
   drawCards();
 }
 
@@ -3485,8 +3798,14 @@ async function askForFlashcards(path: string) {
 }
 
 function drawCards() {
+  // the lecture's Flashcards tab shows the same deck
+  drawRailCards();
   if (page !== "cards" || !studying || !currentPath) return;
   cardsBody.replaceChildren();
+  studyPosition.textContent = "";
+  // nothing to share until there are cards
+  studyShare.hidden = !deck || cardsMaking.has(currentPath);
+  for (const tab of studyModeTabs) tab.setAttribute("aria-selected", String(tab.dataset.mode === studyMode));
   const path = currentPath;
   const making = cardsMaking.get(path);
 
@@ -3519,7 +3838,11 @@ function drawCards() {
     return;
   }
 
+  if (studyMode === "match") return drawMatch(deck);
+  if (studyMode === "test") return drawTestTab();
+
   const card = deck[cardNumber];
+  studyPosition.replaceChildren(makeText("strong", "", String(cardNumber + 1)), ` of ${deck.length}`);
   // both sides are drawn, back to back, and flipping turns the card over
   const flashcard = document.createElement("button");
   flashcard.type = "button";
@@ -3529,13 +3852,13 @@ function drawCards() {
     face.className = `flashcard-face ${which}`;
     const label = document.createElement("span");
     label.className = "flashcard-side";
-    label.textContent = which === "front" ? "Question" : "Answer";
+    label.textContent = which === "front" ? (card.mine ? "Your card" : "Question") : "Answer";
     const text = document.createElement("div");
     text.className = "flashcard-text";
-    text.append(...noteText(which === "front" ? card.front : card.back));
+    text.append(...cardText(which === "front" ? card.front : card.back));
     const hint = document.createElement("span");
     hint.className = "flashcard-hint";
-    hint.textContent = which === "front" ? "Click to see the answer" : "Click to see the question";
+    hint.textContent = "Click or press Space to flip";
     face.append(label, text, hint);
     return face;
   };
@@ -3543,16 +3866,12 @@ function drawCards() {
 
   const controls = document.createElement("div");
   controls.className = "flashcard-controls";
-  const previous = iconButton(icons.left, "Previous card");
+  const previous = makeButton("← Previous", "study-button", () => goToCard(cardNumber - 1));
   previous.disabled = cardNumber === 0;
-  previous.addEventListener("click", () => goToCard(cardNumber - 1));
-  const count = document.createElement("span");
-  count.className = "flashcard-count";
-  count.textContent = `${cardNumber + 1} of ${deck.length}`;
-  const next = iconButton(icons.right, "Next card");
+  const flip = makeButton("Show answer", "study-button primary", () => flashcard.click());
+  const next = makeButton("Next →", "study-button", () => goToCard(cardNumber + 1));
   next.disabled = cardNumber === deck.length - 1;
-  next.addEventListener("click", () => goToCard(cardNumber + 1));
-  controls.append(previous, count, next);
+  controls.append(previous, flip, next);
 
   // the answer's time, only once you've turned the card over
   let time: HTMLButtonElement | null = null;
@@ -3560,9 +3879,9 @@ function drawCards() {
     const secs = card.at;
     time = document.createElement("button");
     time.type = "button";
-    time.className = "notes-time";
-    time.textContent = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`;
-    time.title = "Hear this part";
+    time.className = "hear-it";
+    time.textContent = `Hear it at ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`;
+    time.title = "Play this part of the lecture";
     time.addEventListener("click", () => {
       player.currentTime = Math.max(0, secs - JUMP_EARLY_SECS);
       player.play();
@@ -3576,6 +3895,7 @@ function drawCards() {
     flashcard.classList.toggle("flipped", back);
     flashcard.setAttribute("aria-label", back ? `Answer: ${card.back}. Click to see the question` : `Question: ${card.front}. Click to see the answer`);
     if (time) time.hidden = !back;
+    flip.textContent = back ? "Show question" : "Show answer";
   };
   turn(showingBack);
   flashcard.addEventListener("click", () => turn(!showingBack));
@@ -3584,7 +3904,7 @@ function drawCards() {
   stage.className = "flashcard-stage";
   stage.append(flashcard);
   if (tooLongLectures.has(path)) cardsBody.append(tooLongNote("flashcards"));
-  cardsBody.append(stage, controls);
+  cardsBody.append(studyProgress(deck.length, cardNumber), stage, controls);
 
   // the answer gets the ⚠ if a number on it wasn't said
   const checking = card;
@@ -3592,6 +3912,561 @@ function drawCards() {
     if (!numbers || numbers.length === 0 || deck?.[cardNumber] !== checking) return;
     flashcard.querySelector(".flashcard-face.back .flashcard-text")?.append(numberWarning(numbers));
   });
+}
+
+// --- studying: Flip cards works, Match and Practice test are there to look at until 1.0 ---
+
+type StudyMode = "flip" | "match" | "test";
+let studyMode: StudyMode = "flip";
+const studyModeTabs = [...document.querySelectorAll<HTMLButtonElement>("#study-modes [data-mode]")];
+const studyPosition = document.querySelector<HTMLElement>("#study-position")!;
+const studyShare = document.querySelector<HTMLButtonElement>("#study-share")!;
+
+for (const tab of studyModeTabs) {
+  tab.addEventListener("click", () => {
+    studyMode = tab.dataset.mode as StudyMode;
+    // coming back to Match starts a fresh round
+    if (studyMode === "match") matchGame = null;
+    stopMatchClock();
+    drawCards();
+  });
+}
+
+// a dot per card: done, the one you're on, still to go. a long deck gets a bar instead
+function studyProgress(total: number, at: number) {
+  const progress = document.createElement("div");
+  progress.className = "study-progress";
+  progress.setAttribute("aria-hidden", "true");
+  if (total > 30) {
+    const fill = document.createElement("span");
+    fill.className = "study-bar";
+    fill.style.width = `${((at + 1) / total) * 100}%`;
+    progress.classList.add("long");
+    progress.append(fill);
+    return progress;
+  }
+  for (let i = 0; i < total; i++) {
+    progress.append(makeText("span", i < at ? "study-dot done" : i === at ? "study-dot now" : "study-dot", ""));
+  }
+  return progress;
+}
+
+// Match: up to six cards and their answers, mixed up. click one, then the one that goes with
+// it. a right pair clears, a wrong one flashes. the clock starts on the first click, and the
+// best time for each deck is kept.
+// nothing on a tile is ever cut off or needs scrolling, since reading is the slow part of a
+// speed game: the board fills the room the window has, the words on each tile shrink until
+// they fit, and a card too long for a tile even at the smallest size sits the round out (Flip
+// cards shows it whole). a wordy deck gets fewer, bigger tiles
+
+type MatchTile = { text: string; pair: number; id: number; size: number };
+type MatchGame = {
+  path: string;
+  tiles: MatchTile[];
+  picked: number | null;
+  matched: Set<number>;
+  wrong: number[];
+  startedAt: number;
+  finishedMs: number;
+  // cards in the deck too long for the tiles
+  leftOut: number;
+  // the room it was dealt for ("" if it was dealt before the board could be measured), its
+  // columns, and how short its tiles can get (taller when the window was too small for the cards)
+  dealtFor: string;
+  cols: number;
+  shortestTile: number;
+  // the tile size the words were last fitted to, so a click doesn't measure them all again
+  fittedTo: string;
+};
+let matchGame: MatchGame | null = null;
+let matchClock = 0;
+// the tile to put the keyboard back on after the board is drawn again
+let matchFocus: number | null = null;
+let matchWatch: ResizeObserver | null = null;
+
+const MATCH_GAP = 12;
+const SHORTEST_TILE = 88;
+const TALLEST_TILE = 160;
+// what size the words on a tile can be, biggest first
+const TILE_FONT_SIZES = [15, 14, 13, 12];
+// the hint under the board and the bottom of the page
+const BELOW_BOARD = 96;
+
+type MatchRoom = { width: number; height: number; cols: number };
+type MatchLayout = { cols: number; tileWidth: number; tileHeight: number; roomy: boolean };
+
+function shuffled<T>(items: T[]) {
+  const copy = [...items];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
+// how much room the board has: the width it's given and the height left in the window
+function matchRoom(board: HTMLElement): MatchRoom | null {
+  const app = board.closest<HTMLElement>(".app");
+  const width = board.clientWidth;
+  // not on screen yet
+  if (!app || width === 0) return null;
+  const top = board.getBoundingClientRect().top - app.getBoundingClientRect().top + app.scrollTop;
+  const cols = width >= 600 ? 4 : width >= 400 ? 3 : 2;
+  return { width, height: app.clientHeight - top - BELOW_BOARD, cols };
+}
+
+function roomKey(room: MatchRoom) {
+  return `${room.width} ${Math.round(room.height)}`;
+}
+
+function matchLayout(room: MatchRoom, pairs: number, shortest = SHORTEST_TILE): MatchLayout {
+  const tiles = pairs * 2;
+  let cols = room.cols;
+  // a short last row looks unfinished, so one column fewer when that fills every row without adding one
+  if (cols > 2 && tiles % cols !== 0 && tiles % (cols - 1) === 0 && Math.ceil(tiles / (cols - 1)) === Math.ceil(tiles / cols)) cols -= 1;
+  const rows = Math.ceil(tiles / cols);
+  const each = (room.height - (rows - 1) * MATCH_GAP) / rows;
+  return {
+    cols,
+    tileWidth: (room.width - (cols - 1) * MATCH_GAP) / cols,
+    tileHeight: Math.round(Math.min(TALLEST_TILE, Math.max(shortest, each))),
+    // false when this many rows would run past the bottom of the window
+    roomy: each >= SHORTEST_TILE,
+  };
+}
+
+// how many pairs to try, most first. each one fills whole rows
+function pairCounts(cols: number) {
+  if (cols === 4) return [6, 4, 2];
+  if (cols === 3) return [6, 3];
+  return [4, 3, 2];
+}
+
+// a hidden tile the size of the real ones, to try words in
+function matchRuler(board: HTMLElement, layout: MatchLayout) {
+  const tile = document.createElement("div");
+  tile.className = "match-tile match-ruler";
+  tile.style.width = `${layout.tileWidth}px`;
+  tile.style.height = `${layout.tileHeight}px`;
+  tile.style.minHeight = "0";
+  const words = document.createElement("span");
+  words.className = "match-text";
+  tile.append(words);
+  board.append(tile);
+  const style = getComputedStyle(tile);
+  const wide = tile.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+  const tall = tile.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
+  const tried = new Map<string, number>();
+  return {
+    // the biggest size the words fit at, or 0 when they don't fit at all
+    sizeFor(text: string) {
+      const known = tried.get(text);
+      if (known !== undefined) return known;
+      words.replaceChildren(...cardText(text));
+      let fits = 0;
+      for (const size of TILE_FONT_SIZES) {
+        words.style.fontSize = `${size}px`;
+        // math can't wrap, so a long formula is too wide rather than too tall
+        if (words.offsetHeight <= tall + 0.5 && words.scrollWidth <= wide + 0.5) {
+          fits = size;
+          break;
+        }
+      }
+      tried.set(text, fits);
+      return fits;
+    },
+    remove: () => tile.remove(),
+  };
+}
+
+// up to `most` cards that can be told apart. two with the same words on a side couldn't be,
+// so only the first one plays
+function differentCards(cards: Card[], most: number) {
+  const seen = new Set<string>();
+  const picked: Card[] = [];
+  for (const card of cards) {
+    if (picked.length === most) break;
+    const front = card.front.trim().toLowerCase();
+    const back = card.back.trim().toLowerCase();
+    if (seen.has(front) || seen.has(back)) continue;
+    seen.add(front);
+    seen.add(back);
+    picked.push(card);
+  }
+  return picked;
+}
+
+function dealtGame(picked: Card[], leftOut: number, room: MatchRoom | null, shortestTile = SHORTEST_TILE): MatchGame {
+  const tiles = shuffled(
+    picked.flatMap((card, pair) => [
+      { text: card.front, pair, id: pair * 2, size: 0 },
+      { text: card.back, pair, id: pair * 2 + 1, size: 0 },
+    ]),
+  );
+  return {
+    path: currentPath,
+    tiles,
+    picked: null,
+    matched: new Set(),
+    wrong: [],
+    startedAt: 0,
+    finishedMs: 0,
+    leftOut,
+    dealtFor: room ? roomKey(room) : "",
+    cols: room?.cols ?? 4,
+    shortestTile,
+    fittedTo: "",
+  };
+}
+
+// deals a round sized to the board. null when not even two cards fit on a tile
+function newMatchGame(cards: Card[], board: HTMLElement): MatchGame | null {
+  const mixed = shuffled(cards);
+  const room = matchRoom(board);
+  // dealt again once the board is on screen and can be measured
+  if (!room) return dealtGame(differentCards(mixed, 6), 0, null);
+
+  // a small deck plays all of its cards, so it isn't held to a full board
+  const available = differentCards(mixed, Infinity).length;
+  const counts = pairCounts(room.cols);
+  let best: { picked: Card[]; leftOut: number } | null = null;
+  for (const [i, pairs] of counts.entries()) {
+    const layout = matchLayout(room, pairs);
+    // this many rows would need scrolling, so try fewer
+    if (!layout.roomy && i < counts.length - 1) continue;
+    const ruler = matchRuler(board, layout);
+    const fitting = mixed.filter((card) => ruler.sizeFor(card.front) > 0 && ruler.sizeFor(card.back) > 0);
+    ruler.remove();
+    const picked = differentCards(fitting, pairs);
+    const leftOut = cards.length - fitting.length;
+    if (picked.length >= Math.min(pairs, available)) return dealtGame(picked, leftOut, room);
+    if (!best || picked.length > best.picked.length) best = { picked, leftOut };
+  }
+  if (best && best.picked.length >= 2) return dealtGame(best.picked, best.leftOut, room);
+
+  // a small window more than long cards: the tallest tiles, even if the page has to scroll a bit
+  const pairs = counts[counts.length - 1];
+  const ruler = matchRuler(board, matchLayout(room, pairs, TALLEST_TILE));
+  const fitting = mixed.filter((card) => ruler.sizeFor(card.front) > 0 && ruler.sizeFor(card.back) > 0);
+  ruler.remove();
+  const picked = differentCards(fitting, pairs);
+  if (picked.length < 2) return null;
+  return dealtGame(picked, cards.length - fitting.length, room, TALLEST_TILE);
+}
+
+// sizes the board to its room and works out each tile's word size. false when a round nobody
+// has started no longer fits the window and should be dealt again
+function sizeMatch(board: HTMLElement) {
+  const game = matchGame;
+  const room = matchRoom(board);
+  if (!game || !room) return true;
+  const layout = matchLayout(room, game.tiles.length / 2, game.shortestTile);
+  const fittedTo = `${layout.cols} ${Math.round(layout.tileWidth)} ${layout.tileHeight}`;
+  if (fittedTo !== game.fittedTo) {
+    const ruler = matchRuler(board, layout);
+    for (const tile of game.tiles) tile.size = ruler.sizeFor(tile.text);
+    ruler.remove();
+    game.fittedTo = fittedTo;
+  }
+  board.style.gridTemplateColumns = `repeat(${layout.cols}, minmax(0, 1fr))`;
+  board.style.setProperty("--tile-height", `${layout.tileHeight}px`);
+  const started = game.startedAt > 0 || game.finishedMs > 0;
+  // dealing again for the same room it was dealt for would only deal the same round again
+  if (started || roomKey(room) === game.dealtFor) return true;
+  return Boolean(game.dealtFor) && room.cols === game.cols && game.tiles.every((tile) => tile.size > 0);
+}
+
+function showTileSizes(board: HTMLElement) {
+  if (!matchGame) return;
+  for (const button of board.querySelectorAll<HTMLElement>(".match-tile[data-tile]")) {
+    const tile = matchGame.tiles.find((each) => each.id === Number(button.dataset.tile));
+    const words = button.querySelector<HTMLElement>(".match-text");
+    // a tile the window got too small for mid-round gets the smallest words and grows to fit them
+    if (tile && words) words.style.fontSize = `${tile.size || TILE_FONT_SIZES[TILE_FONT_SIZES.length - 1]}px`;
+  }
+}
+
+// a bigger or smaller window gets bigger or smaller tiles
+function watchMatchRoom(board: HTMLElement) {
+  matchWatch?.disconnect();
+  const app = board.closest<HTMLElement>(".app");
+  if (!app) return;
+  let waiting = 0;
+  matchWatch = new ResizeObserver(() => {
+    cancelAnimationFrame(waiting);
+    waiting = requestAnimationFrame(() => {
+      if (!board.isConnected) {
+        matchWatch?.disconnect();
+        return;
+      }
+      if (sizeMatch(board)) return showTileSizes(board);
+      matchGame = null;
+      drawCards();
+    });
+  });
+  matchWatch.observe(app);
+}
+
+function matchBestKey(path: string) {
+  return `matchBest:${path.slice(path.lastIndexOf("/") + 1)}`;
+}
+
+function matchBest(path: string) {
+  try {
+    return Number(localStorage.getItem(matchBestKey(path))) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+function stopMatchClock() {
+  clearInterval(matchClock);
+  matchClock = 0;
+}
+
+function showMatchClock() {
+  if (!matchGame) return;
+  const playing = page === "cards" && studying && studyMode === "match";
+  if (!playing) return stopMatchClock();
+  const ms = matchGame.finishedMs || (matchGame.startedAt ? Date.now() - matchGame.startedAt : 0);
+  studyPosition.replaceChildren(makeText("strong", "", formatTime(ms)));
+}
+
+function drawMatch(cards: Card[]) {
+  const different = new Set(cards.map((card) => card.back.trim().toLowerCase())).size;
+  if (cards.length < 2 || different < 2) {
+    cardsBody.append(makeText("p", "match-hint", "Match needs at least two cards in the deck."));
+    return;
+  }
+  const head = document.createElement("div");
+  head.className = "match-head";
+  const board = document.createElement("div");
+  board.className = "match-board";
+  // the board goes on the page first so its room can be measured
+  cardsBody.append(head, board);
+
+  const started = matchGame ? matchGame.startedAt > 0 || matchGame.finishedMs > 0 : false;
+  // a different deck, the first time, or dealt before it could be measured: a new round
+  if (!matchGame || matchGame.path !== currentPath || (!matchGame.dealtFor && !started)) matchGame = newMatchGame(cards, board);
+  // the window changed while you were away and the round hasn't started: deal it again
+  if (matchGame && !sizeMatch(board)) {
+    matchGame = newMatchGame(cards, board);
+    if (matchGame) sizeMatch(board);
+  }
+  if (!matchGame) {
+    head.remove();
+    board.remove();
+    cardsBody.append(
+      makeText("p", "match-hint", "These cards are too long for Match tiles. Flip cards shows them in full."),
+      makeButton("Flip cards", "study-button", () => studyModeTabs.find((tab) => tab.dataset.mode === "flip")?.click()),
+    );
+    return;
+  }
+  const game = matchGame;
+  const pairs = game.tiles.length / 2;
+  head.append(makeText("h3", "match-title", "Match each one to its answer"), makeText("span", "match-count", `${game.matched.size} of ${pairs} matched`));
+
+  for (const tile of game.tiles) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "match-tile";
+    button.dataset.tile = String(tile.id);
+    const done = game.matched.has(tile.pair);
+    button.classList.toggle("done", done);
+    button.classList.toggle("picked", game.picked === tile.id);
+    button.classList.toggle("wrong", game.wrong.includes(tile.id));
+    button.disabled = done;
+    const words = document.createElement("span");
+    words.className = "match-text";
+    words.append(...cardText(tile.text));
+    button.append(words);
+    button.addEventListener("click", (event) => {
+      // from the keyboard (no mouse click): keep its place once the board is drawn again
+      matchFocus = event.detail === 0 ? tile.id : null;
+      pickMatchTile(tile);
+    });
+    board.append(button);
+  }
+  showTileSizes(board);
+  watchMatchRoom(board);
+
+  let playAgain: HTMLButtonElement | null = null;
+  if (game.finishedMs) {
+    const best = matchBest(game.path);
+    const done = document.createElement("div");
+    done.className = "match-done";
+    playAgain = makeButton("Play again", "study-button primary", () => {
+      matchGame = newMatchGame(cards, board);
+      drawCards();
+    });
+    done.append(
+      makeText("strong", "match-done-time", `All matched in ${formatTime(game.finishedMs)}`),
+      makeText("span", "match-best", best && best < game.finishedMs ? `Your best is ${formatTime(best)}` : "Your best time for this deck"),
+      playAgain,
+    );
+    cardsBody.append(done);
+  } else {
+    let hint = `Click a card, then the one that goes with it. ${pairs} cards from this deck, mixed.`;
+    if (game.leftOut === 1) hint += " 1 long card is left out because it doesn't fit on a tile. Flip cards shows it in full.";
+    if (game.leftOut > 1) hint += ` ${game.leftOut} long cards are left out because they don't fit on a tile. Flip cards shows them in full.`;
+    cardsBody.append(makeText("p", "match-hint", hint));
+  }
+
+  if (matchFocus !== null) {
+    const buttons = [...board.querySelectorAll<HTMLButtonElement>(".match-tile[data-tile]")];
+    const at = Math.max(0, buttons.findIndex((button) => Number(button.dataset.tile) === matchFocus));
+    // a matched tile can't hold the keyboard, so the next one still open does
+    const next = [...buttons.slice(at), ...buttons.slice(0, at)].find((button) => !button.disabled);
+    (next ?? playAgain)?.focus();
+    matchFocus = null;
+  }
+  showMatchClock();
+}
+
+function pickMatchTile(tile: MatchTile) {
+  const game = matchGame;
+  if (!game || game.finishedMs || game.matched.has(tile.pair)) return;
+  if (!game.startedAt) {
+    game.startedAt = Date.now();
+    stopMatchClock();
+    matchClock = window.setInterval(showMatchClock, 500);
+  }
+  game.wrong = [];
+  if (game.picked === null || game.picked === tile.id) {
+    // first of a pair, or the same one again to put it back
+    game.picked = game.picked === tile.id ? null : tile.id;
+  } else {
+    const first = game.tiles.find((other) => other.id === game.picked)!;
+    if (first.pair === tile.pair) {
+      game.matched.add(tile.pair);
+    } else {
+      game.wrong = [first.id, tile.id];
+      // the red goes away on its own if you don't click again
+      setTimeout(() => {
+        if (matchGame === game && game.wrong.includes(tile.id)) {
+          game.wrong = [];
+          if (page === "cards" && studyMode === "match") {
+            const focused = (document.activeElement as HTMLElement | null)?.dataset?.tile;
+            if (focused !== undefined) matchFocus = Number(focused);
+            drawCards();
+          }
+        }
+      }, 700);
+    }
+    game.picked = null;
+  }
+  if (game.matched.size === game.tiles.length / 2) {
+    game.finishedMs = Date.now() - game.startedAt;
+    stopMatchClock();
+    const best = matchBest(game.path);
+    if (!best || game.finishedMs < best) {
+      try {
+        localStorage.setItem(matchBestKey(game.path), String(game.finishedMs));
+      } catch {
+        // it just won't remember the best
+      }
+    }
+  }
+  drawCards();
+}
+
+// Practice test: its own screens come with the rest of the practice tests
+function drawTestTab() {
+  const state = document.createElement("div");
+  state.className = "soon-panel";
+  state.append(
+    makeText("h3", "soon-title", "Practice test"),
+    makeText("p", "soon-words", "Questions from this deck, a score at the end, and the parts to go back over. Coming in 1.0."),
+    makeButton("Set up a practice test", "study-button primary", () => openTests("one", currentPath)),
+  );
+  cardsBody.append(state);
+}
+
+// the Flashcards tab next to a lecture: how many, Study them, and a quick look at each card.
+// click a question to see its answer
+function drawRailCards() {
+  cardsTabCount.textContent = deck ? String(deck.length) : "";
+  if (view !== "cards" || !currentPath) return;
+  const path = currentPath;
+  const making = cardsMaking.get(path);
+  railCards.replaceChildren();
+  if (deckLoading && making === undefined) return;
+
+  if (making !== undefined || !deck) {
+    const state = document.createElement("div");
+    state.className = "notes-state";
+    if (making !== undefined) {
+      const dot = document.createElement("span");
+      dot.className = "naming-dot";
+      dot.setAttribute("aria-hidden", "true");
+      const words = document.createElement("span");
+      words.textContent =
+        typeof making === "string"
+          ? (waitingFor[making] ?? "Will make flashcards soon").replace("suggest a name", "make flashcards")
+          : making > 0
+            ? `Making flashcards… ${Math.round(making * 100)}%`
+            : "Making flashcards…";
+      state.append(dot, words, cancelButton(() => cancelJob("cards", path)));
+    } else {
+      const words = document.createElement("p");
+      words.textContent = cardsTrouble.get(path) ?? "No flashcards for this lecture yet. Making them takes about a minute.";
+      const make = makeButton("Make flashcards", "export-button", () => askForFlashcards(path));
+      state.append(words, make);
+    }
+    railCards.append(state);
+    return;
+  }
+
+  const lecture = allLectures.find((other) => other.path === path);
+  const head = document.createElement("div");
+  head.className = "rail-cards-head";
+  head.append(makeText("span", "rail-cards-count", deck.length === 1 ? "1 card" : `${deck.length} cards`));
+  const buttons = document.createElement("div");
+  buttons.className = "rail-cards-buttons";
+  if (lecture) buttons.append(makeButton("Study them", "home-button primary", () => studyFromHome(lecture)));
+  buttons.append(makeButton("Practice test", "home-button", () => openTests("one", path)));
+  head.append(buttons);
+
+  const list = document.createElement("ol");
+  list.className = "rail-card-list";
+  for (const card of deck) {
+    const item = document.createElement("li");
+    const question = document.createElement("button");
+    question.type = "button";
+    question.className = "rail-card";
+    question.setAttribute("aria-expanded", "false");
+    const front = document.createElement("span");
+    front.className = "rail-card-front";
+    front.append(...noteText(card.front));
+    const back = document.createElement("span");
+    back.className = "rail-card-back";
+    back.hidden = true;
+    back.append(...noteText(card.back));
+    if (card.mine) question.prepend(makeText("span", "rail-card-mine", "Yours"));
+    question.append(front, back);
+    question.addEventListener("click", () => {
+      back.hidden = !back.hidden;
+      question.setAttribute("aria-expanded", String(!back.hidden));
+    });
+    item.append(question);
+    if (card.mine) {
+      const remove = makeButton("Remove", "rail-card-remove", async () => {
+        remove.disabled = true;
+        try {
+          await invoke("plugin:lecture-pro|remove_my_card", { path, front: card.front, back: card.back });
+          if (path === currentPath) loadFlashcards(path);
+        } catch (error) {
+          showToast(String(error));
+          remove.disabled = false;
+        }
+      });
+      remove.setAttribute("aria-label", "Remove this card you made");
+      item.append(remove);
+    }
+    list.append(item);
+  }
+  if (tooLongLectures.has(path)) railCards.append(tooLongNote("flashcards"));
+  railCards.append(head, list);
 }
 
 function goToCard(number: number) {
@@ -3673,11 +4548,14 @@ async function drawDecks() {
   });
 
   deckGroups.replaceChildren();
-  for (const group of groups.values()) {
+  const courseNames: [string, string][] = [];
+  for (const [key, group] of groups) {
     const filled = [...group.folders.values()].filter((folder) => folder.decks.length > 0);
     if (filled.length === 0) continue;
+    courseNames.push([key, group.name]);
     const section = document.createElement("section");
     section.className = "deck-group";
+    section.dataset.course = key;
     const heading = document.createElement("h2");
     heading.className = "deck-group-name";
     heading.textContent = group.name;
@@ -3701,6 +4579,8 @@ async function drawDecks() {
   if (noDeck.length > 0) {
     const section = document.createElement("section");
     section.className = "deck-group";
+    // made from every course, so it's under All only
+    section.dataset.course = "*";
     const heading = document.createElement("h2");
     heading.className = "deck-group-name";
     heading.textContent = "No flashcards yet";
@@ -3741,36 +4621,69 @@ async function drawDecks() {
     deckGroups.append(section);
   }
 
+  drawDeckFilter(courseNames);
+  reviewBanner.hidden = deckTotal === 0;
   decksSummary.textContent =
     deckTotal === 0
       ? "Lecture makes a deck from each lecture a few minutes after it's transcribed. They'll show up here."
       : `${cardTotal} ${cardTotal === 1 ? "card" : "cards"} in ${deckTotal} ${deckTotal === 1 ? "deck" : "decks"}, made from your lectures.`;
 }
 
+// a deck looks like a little stack of cards: two edges peeking out over the top one
 function buildDeck(lecture: LectureSummary, count: number, making: number | string | undefined) {
   const button = document.createElement("button");
   button.type = "button";
   button.className = "deck";
-  const name = document.createElement("span");
-  name.className = "deck-name";
-  name.textContent = lectureName(lecture);
+  const face = document.createElement("span");
+  face.className = "deck-face";
+  const name = makeText("span", "deck-name", lectureName(lecture));
   const details = document.createElement("span");
   details.className = "deck-details";
-  const when = shortDate(lecture);
   details.title = formatDate(lecture.recorded_at);
+  details.append(shortDate(lecture));
   if (count > 0) {
-    details.textContent = `${when} · ${count} ${count === 1 ? "card" : "cards"}`;
+    details.append(makeText("span", "deck-count", `${count} ${count === 1 ? "card" : "cards"}`));
   } else {
-    details.textContent = typeof making === "number" && making > 0 ? `Making flashcards… ${Math.round(making * 100)}%` : "Making flashcards…";
-    details.classList.add("making");
+    const words = typeof making === "number" && making > 0 ? `Making flashcards… ${Math.round(making * 100)}%` : "Making flashcards…";
+    details.append(makeText("span", "deck-count making", words));
   }
-  button.append(name, details);
+  face.append(name, details);
+  button.append(makeText("span", "deck-edge back", ""), makeText("span", "deck-edge", ""), face);
   button.addEventListener("click", () => studyDeck(lecture));
   return button;
 }
 
+// All, or one course's decks. stays on your pick while you're on the page
+const deckFilter = document.querySelector<HTMLElement>("#deck-filter")!;
+const reviewBanner = document.querySelector<HTMLButtonElement>("#review-banner")!;
+let deckCourse = "";
+
+// spaced review is planned for 1.1
+reviewBanner.addEventListener("click", notReadyUntil("in 1.1"));
+
+function drawDeckFilter(courses: [string, string][]) {
+  // the course you picked may not have any decks anymore
+  if (deckCourse && !courses.some(([key]) => key === deckCourse)) deckCourse = "";
+  deckFilter.hidden = courses.length < 2;
+  const chip = (key: string, label: string) => {
+    const button = makeButton(label, "deck-chip", () => {
+      deckCourse = key;
+      drawDeckFilter(courses);
+    });
+    button.setAttribute("aria-pressed", String(deckCourse === key));
+    return button;
+  };
+  deckFilter.replaceChildren(chip("", "All"), ...courses.map(([key, name]) => chip(key, name)));
+  for (const section of deckGroups.querySelectorAll<HTMLElement>(".deck-group")) {
+    section.hidden = deckCourse !== "" && section.dataset.course !== deckCourse;
+  }
+}
+
 async function studyDeck(lecture: LectureSummary) {
   studying = true;
+  studyMode = "flip";
+  matchGame = null;
+  stopMatchClock();
   studyTitle.textContent = lectureName(lecture);
   cardsBody.replaceChildren();
   deckList.hidden = true;
@@ -3915,6 +4828,65 @@ function lectureName(lecture: LectureSummary) {
   return lecture.title || UNTITLED;
 }
 
+const lectureWhere = document.querySelector<HTMLElement>("#lecture-where")!;
+const lectureLength = document.querySelector<HTMLElement>("#lecture-length")!;
+const examChip = document.querySelector<HTMLButtonElement>("#exam-chip")!;
+const markChip = document.querySelector<HTMLButtonElement>("#mark-chip")!;
+
+// "Math 172 › Unit 7 › 7.4" over the title. nothing for a lecture that isn't in a course or folder
+function showLectureWhere() {
+  const place = currentPath ? placeOfLecture(currentPath) : null;
+  lectureWhere.hidden = !place;
+  lectureWhere.textContent = place ? placeLabel(place) : "";
+}
+
+// "2 about the exam" and "1 mark" under the title
+function showLectureChips() {
+  const exam = shownExamNotes.length;
+  examChip.hidden = exam === 0;
+  examChip.textContent = `${exam} about the exam`;
+  const marks = markStarts.length;
+  markChip.hidden = marks === 0;
+  markChip.textContent = marks === 1 ? "1 mark" : `${marks} marks`;
+}
+
+// the line tags: "About the exam" and "You marked this", over the words
+function tagLines() {
+  for (const tags of transcriptList.querySelectorAll(".line-tags")) tags.remove();
+  const exam = new Set(shownExamNotes.map((note) => note.first_line));
+  lineButtons.forEach((line, index) => {
+    const tags: HTMLElement[] = [];
+    if (exam.has(index)) tags.push(makeText("span", "line-tag exam", "About the exam"));
+    if (line.classList.contains("marked")) tags.push(makeText("span", "line-tag mark", "You marked this"));
+    if (tags.length === 0) return;
+    const holder = document.createElement("span");
+    holder.className = "line-tags";
+    holder.append(...tags);
+    // in front of the words, not in them, so fixing a word still finds the right one
+    line.querySelector(".line-text")?.before(holder);
+  });
+}
+
+// the exam chip opens the list of what was said about it
+examChip.addEventListener("click", () => {
+  setExamNotesOpen(true);
+  examNotesBox.scrollIntoView({ block: "nearest", behavior: "smooth" });
+});
+
+// each click plays the next mark after where you are, then starts over from the first
+markChip.addEventListener("click", () => {
+  if (markStarts.length === 0) return;
+  const nowMs = player.currentTime * 1000;
+  const next = [...markStarts].sort((a, b) => a - b).find((start) => start > nowMs + 1000) ?? Math.min(...markStarts);
+  player.currentTime = next / 1000;
+  player.play();
+  followAgain();
+});
+
+player.addEventListener("loadedmetadata", () => {
+  if (player.duration > 0) lectureLength.textContent = ` · ${formatLength(player.duration * 1000)}`;
+});
+
 function showLectureName(title: string | null | undefined) {
   lectureTitle.textContent = title || UNTITLED;
   showTitleSuggestion();
@@ -3968,7 +4940,8 @@ const icons = {
 
 // --- the open lecture's Suggest a name, Transcribe again and Export live in a ⋯ by its title.
 // one that's running stays out as Cancel, so it can always be stopped ---
-const lectureActionButtons = [suggestNameButton, retranscribeButton, exportButton];
+// Export has its own button next to the ⋯
+const lectureActionButtons = [suggestNameButton, retranscribeButton];
 
 function showLectureActions() {
   for (const button of [suggestNameButton, retranscribeButton]) {
@@ -5470,6 +6443,7 @@ async function openCourse(folder: string) {
   }
   openCourseName = folder;
   courseName.textContent = folder;
+  showCourseCount();
   courseSubject.value = openCourseSettings.subject ?? "";
   courseStatus.textContent = "";
   setSaveTo(folder);
@@ -5484,6 +6458,24 @@ async function openCourse(folder: string) {
   if (page !== "lectures") setPage("lectures");
   heardInput.focus();
 }
+
+// "26 lectures" next to the subject
+const courseCount = document.querySelector<HTMLElement>("#course-count")!;
+
+function showCourseCount() {
+  const count = allLectures.filter((lecture) => lectureIsIn(lecture.path, openCourseName)).length;
+  courseCount.textContent = count === 1 ? "1 lecture" : `${count} lectures`;
+}
+
+// Word fixes and Exams side by side when there's room, tabs when there isn't. it goes by the
+// room around the page, since the page itself is narrower until it's side by side
+const courseArea = coursePage.parentElement!;
+new ResizeObserver(() => {
+  const style = getComputedStyle(courseArea);
+  const room = courseArea.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+  if (room <= 0) return;
+  coursePage.classList.toggle("side-by-side", room >= 860);
+}).observe(courseArea);
 
 function closeCourse() {
   coursePage.hidden = true;
@@ -5670,6 +6662,7 @@ function showSetup(firstLaunch: boolean) {
   showLanguageModel(firstLaunch);
   fullSpeedBox.checked = modelStatus?.full_speed ?? false;
   showWhatsPro();
+  showProCard();
   setupError.textContent = "";
   pickModel(modelStatus?.current ?? (modelStatus?.pro ? "accurate" : "fast"));
 }
@@ -5700,6 +6693,25 @@ function showWhatsPro() {
   accurateChoice.disabled = !pro;
   accurateSize.textContent = modelStatus?.free_during_beta ? "1.6 GB, free during the beta" : "1.6 GB";
 }
+
+// the Lecture Pro card in Settings. licenses come with 1.0, so for now it only says so
+const proLicenseNote = document.querySelector<HTMLElement>("#pro-license-note")!;
+const proLicenseButton = document.querySelector<HTMLButtonElement>("#pro-license")!;
+
+function showProCard() {
+  const pro = modelStatus?.pro ?? false;
+  proLicenseNote.textContent = pro
+    ? modelStatus?.free_during_beta
+      ? "Free during the beta. Licenses and updates come with 1.0."
+      : "Licenses and updates come with 1.0."
+    : "Notes, flashcards, names for your lectures and the most accurate speech model.";
+  proLicenseButton.textContent = pro ? "License" : "Get Pro";
+}
+
+for (const id of ["#smaller-recordings", "#sample-lecture"]) {
+  document.querySelector(id)!.addEventListener("click", notReadyYet);
+}
+proLicenseButton.addEventListener("click", () => openPro());
 
 function hideSetup() {
   setup.hidden = true;
@@ -6403,3 +7415,1020 @@ fullSpeedBox.addEventListener("change", async () => {
   }
 });
 
+
+// --- Practice tests (Pro). Pro writes each lecture's questions once, after its notes and
+// flashcards (or when you ask here), so making a test is instant. pick what to cover, answer one
+// question at a time, then see how it went. it's all in memory while you take it: "Hear it"
+// opens the lecture, and coming back to Practice tests picks up where you were ---
+
+type TestCover = "exam" | "one";
+type TestKind = "choice" | "truefalse" | "short";
+type TestQuestion = {
+  path: string;
+  kind: TestKind;
+  question: string;
+  choices: string[];
+  answer: string;
+  why: string | null;
+  at: number | null;
+  first: boolean;
+};
+// picked: the choice, "true"/"false", or null. right: null until checked, skipped stays null
+type TestAnswer = { picked: string | null; typed: string; checked: boolean; right: boolean | null; skipped: boolean };
+type TestRun = {
+  title: string;
+  questions: TestQuestion[];
+  answers: TestAnswer[];
+  at: number;
+  // moments the professor talked about the exam, for the tag on a question
+  exam: { path: string; at: number }[];
+  saved: boolean;
+};
+type PracticeReady = { path: string; questions: number | null; topics: boolean };
+
+let testCover: TestCover = "exam";
+// the lecture for "One lecture"
+let testLecture = "";
+let testsDrawn = 0;
+let testRun: TestRun | null = null;
+let showingResults = false;
+// the next exam's moments, for asking about them first and the tag
+let testExamMoments: { path: string; at: number }[] = [];
+let testTitle = "";
+// path → questions it has (null: not made yet)
+const practiceReady = new Map<string, number | null>();
+// path → how far along, or why it's waiting
+const practiceMaking = new Map<string, number | string>();
+// path → why it couldn't make them
+const practiceTrouble = new Map<string, string>();
+
+const testSetup = document.querySelector<HTMLElement>("#test-setup")!;
+const testRunBox = document.querySelector<HTMLElement>("#test-run")!;
+const testResultsBox = document.querySelector<HTMLElement>("#test-results")!;
+const testLecturesTitle = document.querySelector<HTMLElement>("#test-lectures-title")!;
+const testLectureList = document.querySelector<HTMLElement>("#test-lecture-list")!;
+const testCoverButtons = [...document.querySelectorAll<HTMLButtonElement>(".test-cover [data-cover]")];
+const testCountButtons = [...document.querySelectorAll<HTMLButtonElement>(".test-count button")];
+const testKindBoxes = [...document.querySelectorAll<HTMLInputElement>(".tests-side .test-option:nth-of-type(2) input")];
+const testFocusBox = document.querySelector<HTMLInputElement>(".tests-side .test-option:nth-of-type(3) input")!;
+const makeTestButton = document.querySelector<HTMLButtonElement>("#make-test")!;
+const prepareTestButton = document.querySelector<HTMLButtonElement>("#prepare-test")!;
+const testNote = document.querySelector<HTMLElement>("#test-note")!;
+const TEST_NOTE = testNote.textContent ?? "";
+const TEST_KINDS: TestKind[] = ["choice", "short", "truefalse"];
+
+function openTests(cover: TestCover, lecturePath?: string) {
+  testCover = cover;
+  if (lecturePath) testLecture = lecturePath;
+  // asking for a new test from somewhere else goes to the setup, not the old results
+  showingResults = false;
+  setPage("tests");
+}
+
+for (const button of testCoverButtons) {
+  button.addEventListener("click", () => {
+    testCover = button.dataset.cover as TestCover;
+    drawTests();
+  });
+}
+
+for (const button of testCountButtons) {
+  button.addEventListener("click", () => {
+    for (const other of testCountButtons) other.setAttribute("aria-checked", String(other === button));
+  });
+}
+
+function testLectureRow(lecture: LectureSummary, checked: boolean, flags: string, pick?: () => void) {
+  const row = document.createElement("label");
+  row.className = "test-lecture";
+  row.dataset.path = lecture.path;
+  const box = document.createElement("input");
+  box.type = pick ? "radio" : "checkbox";
+  box.name = pick ? "test-one" : "";
+  box.checked = checked;
+  if (pick) box.addEventListener("change", pick);
+  box.addEventListener("change", showTestReadiness);
+  const words = document.createElement("span");
+  words.className = "test-lecture-words";
+  const where = lecture.folder ? `${placeLabel(lecture.folder)} · ${shortDate(lecture)}` : shortDate(lecture);
+  words.append(makeText("span", "test-lecture-name", lectureName(lecture)), makeText("span", "test-lecture-where", where));
+  row.append(box, words);
+  if (flags) row.append(makeText("span", "test-lecture-flags", flags));
+  row.append(makeText("span", "test-lecture-ready", ""));
+  return row;
+}
+
+async function drawTests(): Promise<void> {
+  const drawing = ++testsDrawn;
+  testSetup.hidden = Boolean(testRun) || showingResults;
+  testRunBox.hidden = !testRun || showingResults;
+  testResultsBox.hidden = !showingResults;
+  if (showingResults) {
+    drawTestResults();
+    return;
+  }
+  if (testRun) {
+    drawTestRun();
+    return;
+  }
+
+  for (const button of testCoverButtons) button.setAttribute("aria-checked", String(button.dataset.cover === testCover));
+  const newest = newestFirst();
+  testExamMoments = [];
+  testTitle = "";
+
+  if (newest.length === 0) {
+    testLecturesTitle.textContent = "Your lectures";
+    testLectureList.replaceChildren(makeText("p", "test-empty", "Record a lecture first. Practice tests are made from what was said in class."));
+    showTestReadiness();
+    return;
+  }
+
+  if (testCover === "one") {
+    // the lecture you came from, or the newest one
+    if (!newest.some((lecture) => lecture.path === testLecture)) testLecture = currentPath || newest[0].path;
+    if (!newest.some((lecture) => lecture.path === testLecture)) testLecture = newest[0].path;
+    testLecturesTitle.textContent = "Which lecture";
+    testLectureList.replaceChildren(
+      ...newest.slice(0, 12).map((lecture) =>
+        testLectureRow(lecture, lecture.path === testLecture, "", () => {
+          testLecture = lecture.path;
+        }),
+      ),
+    );
+    await loadPracticeReady(newest.slice(0, 12).map((lecture) => lecture.path));
+    if (drawing === testsDrawn) showTestReadiness();
+    return;
+  }
+
+  testLecturesTitle.textContent = "Lectures";
+  testLectureList.replaceChildren();
+  const next = await findNextExam();
+  if (drawing !== testsDrawn || page !== "tests") return;
+  let shown: LectureSummary[];
+  if (!next) {
+    testLecturesTitle.textContent = "Your newest lectures (add exam dates on a course page to pick by exam)";
+    shown = newest.slice(0, 10);
+    testLectureList.replaceChildren(...shown.map((lecture) => testLectureRow(lecture, true, "")));
+  } else {
+    const { course, group, groups } = next;
+    testTitle = group.name;
+    testLecturesTitle.textContent = `Lectures for ${group.name} in ${course.name}`;
+    testExamMoments = group.notes.map((note) => ({ path: note.path, at: Math.floor(note.start_ms / 1000) }));
+    // everything since the last exam that already happened is ticked, older ones aren't
+    const lastExam = groups
+      .filter((other) => other.past && other.date)
+      .map((other) => other.date!)
+      .sort()
+      .pop();
+    const since = lastExam ? new Date(`${lastExam}T23:59:59`).getTime() / 1000 : 0;
+    shown = newest.filter((lecture) => lectureIsIn(lecture.path, course.path));
+    testLectureList.replaceChildren(
+      ...shown.map((lecture) => {
+        const said = group.notes.filter((note) => note.path === lecture.path).length;
+        return testLectureRow(lecture, lecture.recorded_at > since, said ? `${said} about the exam` : "");
+      }),
+    );
+  }
+  await loadPracticeReady(shown.map((lecture) => lecture.path));
+  if (drawing === testsDrawn) showTestReadiness();
+}
+
+async function loadPracticeReady(paths: string[]) {
+  if (!proNames || paths.length === 0) return;
+  try {
+    const ready = await invoke<PracticeReady[]>("plugin:lecture-pro|practice_ready", { paths });
+    for (const item of ready) practiceReady.set(item.path, item.questions);
+  } catch {
+    // the rows just won't say
+  }
+}
+
+function pickedTestLectures() {
+  return [...testLectureList.querySelectorAll<HTMLElement>(".test-lecture")]
+    .filter((row) => row.querySelector<HTMLInputElement>("input")!.checked)
+    .map((row) => row.dataset.path!);
+}
+
+// each row says whether it has questions yet, and the buttons say what pressing them will do
+function showTestReadiness() {
+  for (const row of testLectureList.querySelectorAll<HTMLElement>(".test-lecture")) {
+    const path = row.dataset.path!;
+    const label = row.querySelector<HTMLElement>(".test-lecture-ready")!;
+    const making = practiceMaking.get(path);
+    const count = practiceReady.get(path);
+    label.classList.remove("making", "missing");
+    if (!proNames) {
+      label.textContent = "";
+    } else if (making !== undefined) {
+      label.textContent = typeof making === "number" && making > 0 ? `Getting ready… ${Math.round(making * 100)}%` : "Getting ready…";
+      label.classList.add("making");
+    } else if (count === undefined || count === null) {
+      label.textContent = practiceTrouble.get(path) ? "Couldn't make questions" : "Not ready yet";
+      label.classList.add("missing");
+    } else {
+      label.textContent = count === 0 ? "No questions" : `${count} ${count === 1 ? "question" : "questions"}`;
+    }
+  }
+  const picked = pickedTestLectures();
+  const ready = picked.filter((path) => (practiceReady.get(path) ?? 0) > 0);
+  const missing = picked.filter((path) => practiceReady.get(path) == null && !practiceMaking.has(path));
+  const making = picked.filter((path) => practiceMaking.has(path));
+  makeTestButton.disabled = proNames ? ready.length === 0 : false;
+  prepareTestButton.hidden = !proNames || missing.length === 0;
+  prepareTestButton.textContent = `Get ${missing.length === 1 ? "1 lecture" : `${missing.length} lectures`} ready`;
+  if (!proNames) {
+    testNote.textContent = "Practice tests come with Lecture Pro.";
+  } else if (picked.length === 0) {
+    testNote.textContent = "Pick at least one lecture.";
+  } else if (making.length > 0) {
+    testNote.textContent = `Getting questions ready for ${making.length === 1 ? "1 lecture" : `${making.length} lectures`}. About a minute each, and you can leave this page.`;
+  } else if (ready.length === 0) {
+    testNote.textContent = "These lectures don't have questions yet. Getting them ready takes about a minute each on your Mac.";
+  } else if (missing.length > 0) {
+    testNote.textContent = `${missing.length === 1 ? "1 lecture isn't" : `${missing.length} lectures aren't`} ready yet. The test uses the other ${ready.length === 1 ? "one" : ready.length}.`;
+  } else {
+    testNote.textContent = TEST_NOTE;
+  }
+}
+
+async function prepareTests(paths: string[]) {
+  if (paths.length === 0) return;
+  for (const path of paths) {
+    practiceTrouble.delete(path);
+    practiceMaking.set(path, "soon");
+  }
+  showTestReadiness();
+  try {
+    const when = await invoke<string>("plugin:lecture-pro|prepare_practice", { paths });
+    if (when === "done") {
+      for (const path of paths) practiceMaking.delete(path);
+      await loadPracticeReady(paths);
+    }
+  } catch (error) {
+    for (const path of paths) practiceMaking.delete(path);
+    showToast(String(error), 5000);
+  }
+  showTestReadiness();
+}
+
+prepareTestButton.addEventListener("click", () => {
+  prepareTests(pickedTestLectures().filter((path) => practiceReady.get(path) == null && !practiceMaking.has(path)));
+});
+
+makeTestButton.addEventListener("click", async () => {
+  if (!proNames) {
+    showToast("Practice tests come with Lecture Pro", 4000);
+    return;
+  }
+  const picked = pickedTestLectures();
+  const ready = picked.filter((path) => (practiceReady.get(path) ?? 0) > 0);
+  const kinds = TEST_KINDS.filter((_, index) => testKindBoxes[index]?.checked);
+  if (kinds.length === 0) {
+    testNote.textContent = "Pick at least one kind of question.";
+    return;
+  }
+  const count = Number(testCountButtons.find((button) => button.getAttribute("aria-checked") === "true")?.textContent) || 10;
+  // the exam's moments always go first before an exam, and your focus topics if you asked
+  const first = testCover === "exam" ? [...testExamMoments] : [];
+  if (testFocusBox.checked) first.push(...(await focusMoments(ready)));
+  makeTestButton.disabled = true;
+  try {
+    const questions = await invoke<TestQuestion[]>("plugin:lecture-pro|practice_test", { lectures: ready, count, kinds, first });
+    const lecture = allLectures.find((other) => other.path === ready[0]);
+    const title = testCover === "exam" && testTitle ? testTitle : ready.length === 1 && lecture ? lectureName(lecture) : "Your lectures";
+    testRun = {
+      title,
+      questions,
+      answers: questions.map(() => ({ picked: null, typed: "", checked: false, right: null, skipped: false })),
+      at: 0,
+      exam: testCover === "exam" ? testExamMoments : [],
+      saved: false,
+    };
+    showingResults = false;
+    // the ones that weren't ready get made for next time
+    const missing = picked.filter((path) => practiceReady.get(path) == null && !practiceMaking.has(path));
+    if (missing.length > 0) prepareTests(missing);
+    drawTests();
+  } catch (error) {
+    testNote.textContent = String(error);
+  } finally {
+    makeTestButton.disabled = false;
+  }
+});
+
+// the starred topics and the ones you missed, in the courses these lectures are in
+async function focusMoments(paths: string[]) {
+  const courses = [...new Set(paths.map((path) => placeOfLecture(path)?.split("/")[0]).filter((course): course is string => Boolean(course)))];
+  const moments: { path: string; at: number }[] = [];
+  for (const course of courses) {
+    try {
+      const found = await invoke<CourseTopics>("plugin:lecture-pro|course_topics", { course });
+      for (const topic of found.topics) {
+        if (!topic.starred && topic.missed === 0) continue;
+        for (const seen of topic.appearances) if (seen.at !== null) moments.push({ path: seen.path, at: seen.at });
+      }
+    } catch {
+      // a course it can't read just doesn't add any
+    }
+  }
+  return moments;
+}
+
+// --- taking it ---
+
+function testIsAboutExam(question: TestQuestion, run: TestRun) {
+  return question.at !== null && run.exam.some((moment) => moment.path === question.path && Math.abs(moment.at - question.at!) <= 150);
+}
+
+function lectureTitleOf(path: string) {
+  const lecture = allLectures.find((other) => other.path === path);
+  return lecture ? lectureName(lecture) : "the lecture";
+}
+
+// plays that moment of the lecture. the test waits under Practice tests
+async function hearMoment(path: string, at: number) {
+  await openFromList(path);
+  if (currentPath !== path) return;
+  resumeSpot = false;
+  const play = () => {
+    player.currentTime = Math.max(0, at - JUMP_EARLY_SECS);
+    player.play().catch(() => {});
+    followAgain();
+  };
+  if (player.readyState >= 1) play();
+  else player.addEventListener("loadedmetadata", play, { once: true });
+  if (testRun && !showingResults) showToast("Your test is waiting under Practice tests", 4000);
+}
+
+function hearItButton(question: { path: string; at: number | null }) {
+  if (question.at === null) return null;
+  const at = question.at;
+  return makeButton(`Hear it in ${lectureTitleOf(question.path)} at ${formatTime(at * 1000)}`, "hear-it", () => hearMoment(question.path, at));
+}
+
+function drawTestRun() {
+  const run = testRun!;
+  const question = run.questions[run.at];
+  const answer = run.answers[run.at];
+  const last = run.at === run.questions.length - 1;
+
+  const top = document.createElement("div");
+  top.className = "test-top";
+  const counter = document.createElement("span");
+  counter.className = "test-counter";
+  counter.append("Question ", makeText("strong", "", String(run.at + 1)), ` of ${run.questions.length}`);
+  top.append(makeText("span", "test-kicker", `Practice test · ${run.title}`), counter, makeButton("End test", "study-share", finishTest));
+
+  const bar = document.createElement("div");
+  bar.className = "test-progress";
+  const fill = document.createElement("span");
+  fill.style.width = `${(run.at / run.questions.length) * 100}%`;
+  bar.append(fill);
+
+  const card = document.createElement("section");
+  card.className = "test-card";
+  if (testIsAboutExam(question, run)) card.append(makeText("span", "test-exam-tag", "Your professor talked about this for the exam"));
+  const words = document.createElement("h2");
+  words.className = "test-question";
+  words.append(...noteText(question.question));
+  card.append(words);
+
+  const pick = (value: string) => {
+    if (answer.checked) return;
+    answer.picked = value;
+    drawTestRun();
+  };
+
+  if (question.kind === "choice" || question.kind === "truefalse") {
+    const options = question.kind === "choice" ? question.choices : ["true", "false"];
+    const list = document.createElement("div");
+    list.className = "test-choices";
+    list.setAttribute("role", "radiogroup");
+    options.forEach((option, index) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "test-choice";
+      button.setAttribute("role", "radio");
+      button.setAttribute("aria-checked", String(answer.picked === option));
+      const letter = question.kind === "choice" ? "ABCDE"[index] : option === "true" ? "T" : "F";
+      button.append(makeText("span", "test-letter", letter));
+      const text = document.createElement("span");
+      if (question.kind === "choice") text.append(...noteText(option));
+      else text.textContent = option === "true" ? "True" : "False";
+      button.append(text);
+      if (answer.checked) {
+        button.disabled = true;
+        if (option === question.answer) button.classList.add("right");
+        else if (option === answer.picked) button.classList.add("wrong");
+      }
+      button.addEventListener("click", () => pick(option));
+      list.append(button);
+    });
+    card.append(list);
+  } else {
+    const typed = document.createElement("textarea");
+    typed.className = "test-typed";
+    typed.rows = 3;
+    typed.placeholder = "Your answer. It's only for you, you check it yourself";
+    typed.value = answer.typed;
+    typed.disabled = answer.checked;
+    typed.addEventListener("input", () => (answer.typed = typed.value));
+    card.append(typed);
+    if (answer.checked) {
+      const key = document.createElement("div");
+      key.className = "test-key";
+      key.append(makeText("span", "test-key-label", "The answer"));
+      const keyWords = document.createElement("span");
+      keyWords.append(...noteText(question.answer));
+      key.append(keyWords);
+      card.append(key);
+    }
+  }
+
+  if (answer.checked && answer.right !== null) {
+    const verdict = document.createElement("div");
+    verdict.className = `test-verdict ${answer.right ? "right" : "wrong"}`;
+    verdict.append(makeText("strong", "", answer.right ? "Right" : "Not quite"));
+    if (question.why) {
+      const why = document.createElement("span");
+      why.append(...noteText(question.why));
+      verdict.append(why);
+    }
+    const hear = hearItButton(question);
+    if (hear) verdict.append(hear);
+    card.append(verdict);
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "test-actions";
+  const next = () => {
+    if (last) finishTest();
+    else {
+      run.at++;
+      drawTestRun();
+    }
+  };
+  if (!answer.checked) {
+    actions.append(
+      makeButton("Skip", "study-button", () => {
+        answer.skipped = true;
+        answer.checked = true;
+        next();
+      }),
+    );
+    if (question.kind === "short") {
+      actions.append(
+        makeButton("Show the answer", "study-button primary", () => {
+          answer.checked = true;
+          drawTestRun();
+        }),
+      );
+    } else {
+      const check = makeButton("Check", "study-button primary", () => {
+        answer.checked = true;
+        answer.right = answer.picked === question.answer;
+        drawTestRun();
+      });
+      check.disabled = answer.picked === null;
+      actions.append(check);
+    }
+  } else if (question.kind === "short" && answer.right === null && !answer.skipped) {
+    // you check a short answer yourself
+    const grade = (right: boolean) => {
+      answer.right = right;
+      drawTestRun();
+    };
+    const hear = hearItButton(question);
+    if (hear) actions.append(hear);
+    actions.append(makeButton("I missed it", "study-button", () => grade(false)), makeButton("I got it", "study-button primary", () => grade(true)));
+  } else {
+    actions.append(makeButton(last ? "See how it went" : "Next question", "study-button primary", next));
+  }
+
+  testRunBox.replaceChildren(top, bar, card, actions);
+  // a short answer starts in its box. otherwise the main button is where Return goes
+  const box = card.querySelector<HTMLTextAreaElement>(".test-typed:not(:disabled)");
+  if (box) box.focus({ preventScroll: true });
+  else actions.querySelector<HTMLButtonElement>(".study-button.primary:not(:disabled)")?.focus({ preventScroll: true });
+}
+
+// 1 to 4 or A to D picks a choice, T or F for true or false, Return presses the main button.
+// typing in the answer box is left alone, ⌘Return there shows the answer
+document.addEventListener("keydown", (event) => {
+  if (page !== "tests" || !testRun || showingResults || event.altKey || event.ctrlKey) return;
+  if (document.querySelector("dialog[open]")) return;
+  const typing = (event.target as HTMLElement).closest("textarea, input");
+  if (typing && !(event.key === "Enter" && event.metaKey)) return;
+  const question = testRun.questions[testRun.at];
+  const answer = testRun.answers[testRun.at];
+  if (event.metaKey && event.key !== "Enter") return;
+  if (event.key === "Enter") {
+    const main = testRunBox.querySelector<HTMLButtonElement>(".test-actions .study-button.primary:not(:disabled)");
+    if (main && (event.target as HTMLElement).tagName !== "BUTTON") {
+      event.preventDefault();
+      main.click();
+    }
+    return;
+  }
+  if (answer.checked) return;
+  const key = event.key.toUpperCase();
+  let value: string | undefined;
+  if (question.kind === "choice") {
+    const index = "1234".includes(key) ? Number(key) - 1 : "ABCD".indexOf(key);
+    value = index >= 0 ? question.choices[index] : undefined;
+  } else if (question.kind === "truefalse") {
+    value = key === "T" ? "true" : key === "F" ? "false" : undefined;
+  }
+  if (value !== undefined) {
+    event.preventDefault();
+    answer.picked = value;
+    drawTestRun();
+  }
+});
+
+function finishTest() {
+  const run = testRun;
+  if (!run) return;
+  showingResults = true;
+  if (!run.saved) {
+    run.saved = true;
+    // only what you answered counts toward "needs work", skips don't
+    const answers = run.questions
+      .map((question, index) => ({ question, answer: run.answers[index] }))
+      .filter(({ answer }) => answer.right !== null)
+      .map(({ question, answer }) => ({ path: question.path, question: question.question, at: question.at, right: answer.right }));
+    invoke("plugin:lecture-pro|save_test", { answers }).catch(() => {});
+  }
+  drawTests();
+}
+
+// --- how it went ---
+
+function drawTestResults(): void {
+  const run = testRun;
+  if (!run) {
+    showingResults = false;
+    drawTests();
+    return;
+  }
+  const rows = run.questions.map((question, index) => ({ question, answer: run.answers[index] }));
+  const answered = rows.filter(({ answer }) => answer.right !== null);
+  const right = answered.filter(({ answer }) => answer.right).length;
+  const skipped = rows.length - answered.length;
+  const missed = rows.filter(({ answer }) => answer.right === false);
+
+  const summary = document.createElement("section");
+  summary.className = "test-score";
+  const score = document.createElement("span");
+  score.className = "test-score-number";
+  score.append(String(right), makeText("span", "", ` / ${rows.length}`));
+  const words = skipped > 0 ? `${skipped} skipped. ` : "";
+  summary.append(
+    makeText("span", "test-kicker", `Practice test · ${run.title}`),
+    score,
+    makeText("p", "test-score-words", `${words}${missed.length === 0 ? (answered.length ? "Nothing missed." : "") : `${missed.length} to go back over, each with the moment it was said.`}`),
+  );
+  const buttons = document.createElement("div");
+  buttons.className = "test-actions";
+  if (missed.length > 0) {
+    buttons.append(
+      makeButton(`Try the ${missed.length === 1 ? "one" : missed.length} I missed again`, "study-button primary", () => {
+        const questions = missed.map(({ question }) => question);
+        testRun = {
+          ...run,
+          title: `${run.title}, again`,
+          questions,
+          answers: questions.map(() => ({ picked: null, typed: "", checked: false, right: null, skipped: false })),
+          at: 0,
+          saved: false,
+        };
+        showingResults = false;
+        drawTests();
+      }),
+    );
+  }
+  buttons.append(
+    makeButton("New test", missed.length ? "study-button" : "study-button primary", () => {
+      testRun = null;
+      showingResults = false;
+      drawTests();
+    }),
+  );
+  summary.append(buttons);
+
+  // by lecture: how many right of how many asked
+  const byLecture = document.createElement("section");
+  byLecture.className = "test-by-lecture";
+  byLecture.append(makeText("h3", "test-section-title", "By lecture"));
+  const lectures = [...new Set(rows.map(({ question }) => question.path))];
+  for (const path of lectures) {
+    const mine = rows.filter(({ question }) => question.path === path);
+    const got = mine.filter(({ answer }) => answer.right).length;
+    const row = document.createElement("div");
+    row.className = "test-lecture-score";
+    const meter = document.createElement("span");
+    meter.className = "test-meter";
+    const fill = document.createElement("span");
+    fill.style.width = `${(got / mine.length) * 100}%`;
+    meter.append(fill);
+    row.append(makeText("span", "test-lecture-score-name", lectureTitleOf(path)), meter, makeText("span", "test-lecture-score-number", `${got} / ${mine.length}`));
+    byLecture.append(row);
+  }
+
+  const top = document.createElement("div");
+  top.className = "test-results-top";
+  top.append(summary, byLecture);
+
+  const parts: HTMLElement[] = [top];
+  if (missed.length > 0) {
+    parts.push(makeText("h3", "test-section-title", missed.length === 1 ? "The one you missed" : `The ${missed.length} you missed`));
+    const list = document.createElement("ol");
+    list.className = "test-missed";
+    for (const { question, answer } of missed) {
+      const item = document.createElement("li");
+      const text = document.createElement("div");
+      text.className = "test-missed-words";
+      const asked = document.createElement("span");
+      asked.className = "test-missed-question";
+      asked.append(...noteText(question.question));
+      const fix = document.createElement("span");
+      fix.className = "test-missed-fix";
+      const show = (value: string) => (question.kind === "truefalse" ? (value === "true" ? "true" : "false") : value);
+      if (question.kind === "short") {
+        fix.append("The answer: ", ...noteText(question.answer));
+      } else {
+        fix.append("You said ", ...noteText(show(answer.picked ?? "")), ". It's ", ...noteText(show(question.answer)), ".");
+      }
+      text.append(asked, fix);
+      item.append(text);
+      const hear = hearItButton(question);
+      if (hear) item.append(hear);
+      list.append(item);
+    }
+    parts.push(list);
+  }
+  testResultsBox.replaceChildren(...parts);
+}
+
+// --- Pro getting questions ready ---
+
+listen<[string, number]>("practice-progress", (event) => {
+  const [path, progress] = event.payload;
+  practiceMaking.set(path, progress);
+  if (page === "tests" && !testRun) showTestReadiness();
+  if (page === "focus") showFocusWaiting();
+});
+
+listen<[string, string]>("practice-waiting", (event) => {
+  const [path, why] = event.payload;
+  practiceMaking.set(path, why);
+  if (page === "tests" && !testRun) showTestReadiness();
+  if (page === "focus") showFocusWaiting();
+});
+
+listen<string>("practice-ready", async (event) => {
+  const path = event.payload;
+  practiceMaking.delete(path);
+  practiceTrouble.delete(path);
+  await loadPracticeReady([path]);
+  if (page === "tests" && !testRun) showTestReadiness();
+  if (page === "focus") drawFocus();
+});
+
+listen<[string, string]>("practice-stopped", (event) => {
+  const [path, why] = event.payload;
+  practiceMaking.delete(path);
+  if (why) practiceTrouble.set(path, why);
+  if (page === "tests" && !testRun) showTestReadiness();
+  if (page === "focus") drawFocus();
+});
+
+// --- Focus topics (Pro): every topic a course taught, followed from lecture to lecture.
+// starred ones and the ones you missed on a test go first, and practice tests ask about them
+// first when "Ask about mine first" is on ---
+
+type TopicAppearance = { path: string; at: number | null; level: number };
+type CourseTopic = { key: string; name: string; level: number; appearances: TopicAppearance[]; missed: number; starred: boolean };
+type CourseTopics = { topics: CourseTopic[]; lectures: number; waiting: string[] };
+
+const focusCourses = document.querySelector<HTMLElement>("#focus-courses")!;
+const focusInput = document.querySelector<HTMLInputElement>("#focus-input")!;
+const focusWaiting = document.querySelector<HTMLElement>("#focus-waiting")!;
+const focusList = document.querySelector<HTMLElement>("#focus-list")!;
+let focusCourse = "";
+let focusDrawn = 0;
+let focusShown: CourseTopics | null = null;
+const LEVEL_WORDS = ["", "Introduced", "Practiced", "Went further"];
+
+// the course of the lecture you last had open, or the first one with lectures
+function pickFocusCourse() {
+  const courses = places.filter((place) => place.course && allLectures.some((lecture) => lectureIsIn(lecture.path, place.path)));
+  if (courses.some((course) => course.path === focusCourse)) return courses;
+  const fromLecture = currentPath ? placeOfLecture(currentPath)?.split("/")[0] : undefined;
+  focusCourse = courses.find((course) => course.path === fromLecture)?.path ?? courses[0]?.path ?? "";
+  return courses;
+}
+
+async function drawFocus() {
+  const drawing = ++focusDrawn;
+  const courses = pickFocusCourse();
+  focusCourses.hidden = courses.length < 2;
+  focusCourses.replaceChildren(
+    ...courses.map((course) => {
+      const chip = makeButton(course.name, "deck-chip", () => {
+        focusCourse = course.path;
+        drawFocus();
+      });
+      chip.setAttribute("aria-pressed", String(course.path === focusCourse));
+      return chip;
+    }),
+  );
+  if (!proNames) {
+    focusWaiting.hidden = true;
+    focusList.replaceChildren(focusEmpty("Focus topics come with Lecture Pro", "It finds every topic in your lectures and follows each one as it gets harder, so you know what to study."));
+    return;
+  }
+  if (!focusCourse) {
+    focusWaiting.hidden = true;
+    focusList.replaceChildren(focusEmpty("No courses yet", "Make a course in the sidebar and put lectures in it. Each course gets its own topics."));
+    return;
+  }
+  try {
+    const found = await invoke<CourseTopics>("plugin:lecture-pro|course_topics", { course: focusCourse });
+    if (drawing !== focusDrawn || page !== "focus") return;
+    focusShown = found;
+  } catch (error) {
+    if (drawing !== focusDrawn) return;
+    focusShown = null;
+    focusList.replaceChildren(focusEmpty("Couldn't read this course's topics", String(error)));
+    return;
+  }
+  showFocusWaiting();
+  drawFocusTopics();
+}
+
+function focusEmpty(title: string, words: string) {
+  const box = document.createElement("div");
+  box.className = "focus-empty";
+  box.append(makeText("p", "focus-empty-title", title), makeText("p", "focus-empty-words", words));
+  return box;
+}
+
+// lectures in the course that don't have topics yet: being made, or a button to make them
+function showFocusWaiting() {
+  const shown = focusShown;
+  if (!shown) return;
+  const making = shown.waiting.filter((path) => practiceMaking.has(path));
+  const missing = shown.waiting.filter((path) => !practiceMaking.has(path) && !practiceTrouble.has(path));
+  focusWaiting.hidden = making.length === 0 && missing.length === 0;
+  if (making.length > 0) {
+    focusWaiting.replaceChildren(
+      makeText("span", "naming-dot", ""),
+      makeText("span", "", `Finding topics in ${making.length === 1 ? "1 lecture" : `${making.length} lectures`}. About a minute each, it keeps going if you leave.`),
+    );
+  } else if (missing.length > 0) {
+    focusWaiting.replaceChildren(
+      makeText("span", "", `${missing.length === 1 ? "1 lecture doesn't" : `${missing.length} lectures don't`} have topics yet.`),
+      makeButton(`Find ${missing.length === 1 ? "its" : "their"} topics`, "study-button", () => {
+        for (const path of missing) practiceMaking.set(path, "soon");
+        showFocusWaiting();
+        invoke<string>("plugin:lecture-pro|prepare_practice", { paths: missing })
+          .then((when) => {
+            if (when === "done") {
+              for (const path of missing) practiceMaking.delete(path);
+              drawFocus();
+            }
+          })
+          .catch((error) => {
+            for (const path of missing) practiceMaking.delete(path);
+            showToast(String(error), 5000);
+            showFocusWaiting();
+          });
+      }),
+    );
+  }
+}
+
+function drawFocusTopics() {
+  const shown = focusShown;
+  if (!shown) return;
+  const search = focusInput.value.trim().toLowerCase();
+  // starred first, then the ones you're missing, then the furthest along, newest first
+  const latest = (topic: CourseTopic) => Math.max(...topic.appearances.map((seen) => recordedAt(seen.path)));
+  const topics = [...shown.topics]
+    .filter((topic) => !search || topic.name.toLowerCase().includes(search))
+    .sort((a, b) => Number(b.starred) - Number(a.starred) || b.missed - a.missed || latest(b) - latest(a));
+  if (shown.topics.length === 0) {
+    focusList.replaceChildren(
+      focusEmpty(
+        "No topics yet",
+        shown.lectures === 0 ? "This course doesn't have any lectures yet." : "Topics show up once Lecture has read this course's lectures, right after their notes and flashcards.",
+      ),
+    );
+    return;
+  }
+  if (topics.length === 0) {
+    focusList.replaceChildren(focusEmpty(`Nothing called “${focusInput.value.trim()}” yet`, "It hasn't come up in this course's lectures, or it goes by another name. Try a shorter word."));
+    return;
+  }
+  focusList.replaceChildren(...topics.map(topicCard));
+}
+
+function recordedAt(path: string) {
+  return allLectures.find((lecture) => lecture.path === path)?.recorded_at ?? 0;
+}
+
+function topicCard(topic: CourseTopic) {
+  const card = document.createElement("article");
+  card.className = "topic-card";
+  card.classList.toggle("starred", topic.starred);
+
+  const head = document.createElement("div");
+  head.className = "topic-head";
+  head.append(makeText("h2", "topic-name", topic.name));
+  if (topic.missed > 0) head.append(makeText("span", "topic-missed", `Missed ${topic.missed} on a test`));
+  const star = makeButton(topic.starred ? "★ Focusing" : "☆ Focus on this", "topic-star", async () => {
+    star.disabled = true;
+    try {
+      await invoke("plugin:lecture-pro|star_topic", { course: focusCourse, key: topic.key, on: !topic.starred });
+      topic.starred = !topic.starred;
+      drawFocusTopics();
+    } catch (error) {
+      showToast(String(error), 4000);
+      star.disabled = false;
+    }
+  });
+  star.setAttribute("aria-pressed", String(topic.starred));
+  head.append(star);
+
+  // how far it's gone: three steps
+  const level = document.createElement("div");
+  level.className = "topic-level";
+  const steps = document.createElement("span");
+  steps.className = "topic-steps";
+  steps.setAttribute("aria-hidden", "true");
+  for (let step = 1; step <= 3; step++) steps.append(makeText("span", step <= topic.level ? "on" : "", ""));
+  level.append(steps, makeText("span", "topic-level-word", LEVEL_WORDS[topic.level] ?? ""));
+  const grew = topic.appearances.length > 1 && topic.appearances[topic.appearances.length - 1].level > topic.appearances[0].level;
+  if (grew) level.append(makeText("span", "topic-grew", "Got harder over time"));
+
+  // every lecture it came up in, oldest first
+  const list = document.createElement("ol");
+  list.className = "topic-path";
+  for (const seen of topic.appearances) {
+    const item = document.createElement("li");
+    item.className = `level-${seen.level}`;
+    const lecture = allLectures.find((other) => other.path === seen.path);
+    item.append(
+      makeText("span", "topic-path-level", LEVEL_WORDS[seen.level] ?? ""),
+      makeText("span", "topic-path-lecture", lecture ? `${lectureName(lecture)} · ${shortDate(lecture)}` : "A lecture"),
+    );
+    if (seen.at !== null) {
+      const at = seen.at;
+      item.append(makeButton(formatTime(at * 1000), "notes-time", () => hearMoment(seen.path, at)));
+    }
+    list.append(item);
+  }
+  card.append(head, level, list);
+  return card;
+}
+
+focusInput.addEventListener("input", drawFocusTopics);
+document.querySelector<HTMLFormElement>("#focus-form")!.addEventListener("submit", (event) => event.preventDefault());
+
+// --- dialogs: Close buttons, and a note inside for "not ready", since a toast would be under it ---
+
+for (const close of document.querySelectorAll<HTMLButtonElement>("dialog [data-close]")) {
+  close.addEventListener("click", () => close.closest("dialog")?.close());
+}
+
+function dialogNote(dialog: HTMLDialogElement, text: string) {
+  let note = dialog.querySelector<HTMLElement>(".dialog-note");
+  if (!note) {
+    note = document.createElement("p");
+    note.className = "dialog-note";
+    note.setAttribute("role", "status");
+    (dialog.querySelector(".pro-right, .share-left") ?? dialog).append(note);
+  }
+  note.textContent = text;
+}
+
+// --- ⌘K: search your lectures, or ask Lecture to do something (the asking is 1.1) ---
+
+const assistant = document.querySelector<HTMLDialogElement>("#assistant")!;
+const assistantInput = document.querySelector<HTMLInputElement>("#assistant-input")!;
+const assistantAnswer = document.querySelector<HTMLElement>("#assistant-answer")!;
+
+function openAssistant() {
+  if (assistant.open || document.querySelector("dialog[open]")) return;
+  assistantInput.value = "";
+  assistantAnswer.hidden = true;
+  assistant.showModal();
+  assistantInput.focus();
+}
+
+document.addEventListener("keydown", (event) => {
+  if (event.metaKey && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "k") {
+    event.preventDefault();
+    if (assistant.open) assistant.close();
+    else openAssistant();
+  }
+});
+
+function answerAssistant(query: string) {
+  const text = query.trim();
+  if (!text) {
+    assistantAnswer.hidden = true;
+    return;
+  }
+  // searching works now, through the search box in the sidebar
+  const search = makeButton(`Search your lectures for “${text}”`, "assistant-search", () => {
+    assistant.close();
+    if (layout.classList.contains("collapsed")) setSidebarHidden(false);
+    searchInput.value = text;
+    searchInput.dispatchEvent(new Event("input"));
+    searchInput.focus();
+  });
+  const later = makeText("p", "assistant-later", "Asking Lecture to do things for you, like moving lectures or making a test, comes in 1.1. Nothing was changed.");
+  assistantAnswer.replaceChildren(search, later);
+  assistantAnswer.hidden = false;
+}
+
+document.querySelector<HTMLFormElement>("#assistant-form")!.addEventListener("submit", (event) => {
+  // the form would close the dialog
+  event.preventDefault();
+  answerAssistant(assistantInput.value);
+});
+
+for (const example of document.querySelectorAll<HTMLButtonElement>("#assistant-examples button")) {
+  example.addEventListener("click", () => {
+    assistantInput.value = example.textContent ?? "";
+    answerAssistant(assistantInput.value);
+  });
+}
+
+// click outside the box closes it
+assistant.addEventListener("click", (event) => {
+  if (event.target === assistant) assistant.close();
+});
+
+// --- sharing a deck (coming soon) ---
+
+const shareDialog = document.querySelector<HTMLDialogElement>("#share-dialog")!;
+
+function openShare() {
+  const lecture = allLectures.find((other) => other.path === currentPath);
+  if (!lecture || !deck) return;
+  document.querySelector("#share-title")!.textContent = lectureName(lecture);
+  document.querySelector("#share-cards-label")!.textContent = deck.length === 1 ? "1 flashcard" : `${deck.length} flashcards`;
+  const course = lecture.folder?.split("/")[0];
+  document.querySelector("#share-preview-where")!.textContent = `${course ? `${course} · ` : ""}${deck.length === 1 ? "1 flashcard" : `${deck.length} flashcards`}`;
+  document.querySelector("#share-preview-title")!.textContent = lectureName(lecture);
+  document.querySelector("#share-preview-question")!.replaceChildren(...noteText(deck[0].front));
+  document.querySelector("#share-preview-count")!.textContent = `Tap to flip · 1 of ${deck.length}`;
+  shareDialog.querySelector(".dialog-note")?.remove();
+  shareDialog.showModal();
+}
+
+const shareHow = [...document.querySelectorAll<HTMLButtonElement>(".share-how button")];
+for (const button of shareHow) {
+  button.addEventListener("click", () => {
+    for (const other of shareHow) other.setAttribute("aria-checked", String(other === button));
+    document.querySelector("#share-go")!.textContent = button === shareHow[0] ? "Copy link" : "Save the file";
+  });
+}
+
+document.querySelector("#share-go")!.addEventListener("click", () => dialogNote(shareDialog, "Not ready yet, coming soon"));
+document.querySelector("#study-share")!.addEventListener("click", openShare);
+
+// --- Lecture Pro: what it adds and what it costs. buying comes in 1.0 ---
+
+const proDialog = document.querySelector<HTMLDialogElement>("#pro-dialog")!;
+
+function openPro() {
+  document.querySelector("#pro-kicker")!.textContent = modelStatus?.pro && modelStatus.free_during_beta ? "Free during the beta" : "Lecture Pro";
+  proDialog.querySelector(".dialog-note")?.remove();
+  proDialog.showModal();
+}
+
+for (const id of ["#pro-buy", "#pro-key"]) {
+  document.querySelector(id)!.addEventListener("click", () => dialogNote(proDialog, "Not ready yet, coming in 1.0"));
+}
+
+// --- What's new in this version ---
+
+const whatsNew = document.querySelector<HTMLDialogElement>("#whats-new")!;
+
+async function openWhatsNew() {
+  let version = "";
+  try {
+    version = await getVersion();
+  } catch {
+    // the heading is enough without it
+  }
+  document.querySelector("#whats-new-version")!.textContent = version ? `Lecture ${version}` : "Lecture";
+  whatsNew.showModal();
+}
+
+document.querySelector("#open-whats-new")!.addEventListener("click", openWhatsNew);

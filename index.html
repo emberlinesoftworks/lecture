@@ -58,6 +58,12 @@
           <button class="page-tab" type="button" data-page="cards">
             <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 6.5h12v9H4zM6.5 4h9.5v9" /></svg>Flashcards
           </button>
+          <button class="page-tab" type="button" data-page="tests">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5.5 3.5h9v13h-9z" /><path d="M8 7.5l1.2 1.2L11.8 6M8 12h4.5" /></svg>Practice tests
+          </button>
+          <button class="page-tab" type="button" data-page="focus">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="6.5" /><circle cx="10" cy="10" r="2.5" /></svg>Focus topics
+          </button>
         </nav>
         <div class="side-divider"></div>
 
@@ -144,24 +150,44 @@
             <div class="download-track"><div id="download-fill" class="download-fill"></div></div>
           </div>
 
-          <label id="full-speed" class="full-speed" hidden>
-            <input id="full-speed-box" type="checkbox" />
-            <span class="full-speed-words">
-              <span class="full-speed-name">Transcribe files at full speed</span>
-              <span class="full-speed-note">For imported videos and Transcribe again. Finishes faster, but your Mac will get pretty warm while it works. Recording in class always stays gentle.</span>
-            </span>
-          </label>
-
-          <div id="language-model" class="language-model" hidden>
-            <div class="language-model-words">
-              <span class="language-model-top">
-                <span class="full-speed-name">Names, notes and flashcards</span>
-                <span class="plan-badge plan-badge-pro">Pro</span>
+          <div class="settings-grid">
+            <label id="full-speed" class="full-speed" hidden>
+              <input id="full-speed-box" type="checkbox" />
+              <span class="full-speed-words">
+                <span class="full-speed-name">Transcribe files at full speed</span>
+                <span class="full-speed-note">For imported videos and Transcribe again. Finishes faster, but your Mac will get pretty warm while it works. Recording in class always stays gentle.</span>
               </span>
-              <span id="language-model-note" class="full-speed-note"></span>
-              <div id="language-model-track" class="download-track" hidden><div id="language-model-fill" class="download-fill"></div></div>
+            </label>
+
+            <div id="language-model" class="language-model" hidden>
+              <div class="language-model-words">
+                <span class="language-model-top">
+                  <span class="full-speed-name">Names, notes and flashcards</span>
+                  <span class="plan-badge plan-badge-pro">Pro</span>
+                </span>
+                <span id="language-model-note" class="full-speed-note"></span>
+                <div id="language-model-track" class="download-track" hidden><div id="language-model-fill" class="download-fill"></div></div>
+              </div>
+              <button id="language-model-button" class="setup-back language-model-button" type="button">Download</button>
             </div>
-            <button id="language-model-button" class="setup-back language-model-button" type="button">Download</button>
+            <!-- not built yet (1.0): shown so you can see where they'll go -->
+            <div class="settings-card settings-only">
+              <span class="settings-card-words">
+                <span class="full-speed-name">Smaller recordings</span>
+                <span class="full-speed-note">Classes older than two weeks are kept as smaller audio, about 25 MB instead of 144 MB. They sound the same.</span>
+              </span>
+              <button id="smaller-recordings" class="switch" type="button" role="switch" aria-checked="false" aria-label="Smaller recordings"><span></span></button>
+            </div>
+            <div class="settings-card settings-only">
+              <span class="settings-card-words">
+                <span class="language-model-top">
+                  <span class="full-speed-name">Lecture Pro</span>
+                  <span class="plan-badge plan-badge-pro">Pro</span>
+                </span>
+                <span id="pro-license-note" class="full-speed-note"></span>
+              </span>
+              <button id="pro-license" class="setup-back language-model-button" type="button">License</button>
+            </div>
           </div>
 
           <p id="setup-error" class="setup-error" role="alert"></p>
@@ -171,10 +197,22 @@
             <button id="download" class="download-button" type="button">Download</button>
           </div>
 
+          <!-- the welcome: a sample lecture to look at while the model downloads (coming in 1.0) -->
+          <button id="sample-lecture" class="sample-lecture welcome-only" type="button">
+            <span class="sample-play" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z" /></svg></span>
+            <span class="sample-words">
+              <strong>While you wait, try the sample lecture</strong>
+              <span>A few minutes on the chain rule, with its notes and flashcards already made, so you can see what you get after a real class.</span>
+            </span>
+          </button>
+
+          <p class="welcome-policy welcome-only">Before recording a class, check your school's recording policy. Some schools and professors ask you to get permission first.</p>
+
           <!-- the version, the recording note and the licenses. not on the welcome screen -->
           <details id="about" class="about" hidden>
             <summary>About Lecture</summary>
             <p id="about-version" class="about-version"></p>
+            <button id="open-whats-new" class="text-button" type="button">What's new in this version</button>
             <p class="full-speed-note">
               Before recording a class, check your school's recording policy. Some schools and professors
               ask you to get permission first.
@@ -191,29 +229,38 @@
           <div class="course-top">
             <button id="course-back" class="text-button" type="button">Back</button>
           </div>
-          <h1 id="course-name" class="course-name"></h1>
-
-          <label class="course-field">
-            <span>Subject</span>
-            <select id="course-subject">
-              <option value="">None</option>
-              <option value="math">Math</option>
-              <option value="physics">Physics</option>
-              <option value="chemistry">Chemistry</option>
-              <option value="biology">Biology</option>
-              <option value="nursing">Nursing</option>
-              <option value="computer science">Computer science</option>
-              <option value="history">History</option>
-              <option value="other">Other</option>
-            </select>
-          </label>
+          <div class="course-head">
+            <h1 id="course-name" class="course-name"></h1>
+            <div class="course-meta">
+              <span id="course-count" class="course-count"></span>
+              <label class="course-field">
+                <span>Subject</span>
+                <select id="course-subject">
+                  <option value="">None</option>
+                  <option value="math">Math</option>
+                  <option value="physics">Physics</option>
+                  <option value="chemistry">Chemistry</option>
+                  <option value="biology">Biology</option>
+                  <option value="nursing">Nursing</option>
+                  <option value="computer science">Computer science</option>
+                  <option value="history">History</option>
+                  <option value="other">Other</option>
+                </select>
+              </label>
+            </div>
+          </div>
 
           <div class="course-tabs" role="tablist">
             <button id="tab-words" class="course-tab on" type="button" role="tab" aria-selected="true">Word fixes</button>
             <button id="tab-exams" class="course-tab" type="button" role="tab" aria-selected="false">Exams</button>
           </div>
 
+          <div class="course-panels">
           <div id="course-words" class="course-words">
+            <div class="course-panel-head">
+              <h2 class="course-panel-title">Word fixes</h2>
+              <p class="course-panel-about">Fix a word once and every lecture in the course gets it.</p>
+            </div>
             <form id="word-form" class="word-form">
               <label>
                 <span>Lecture wrote</span>
@@ -230,6 +277,10 @@
           </div>
 
           <div id="course-exams" class="course-exams" hidden>
+            <div class="course-panel-head">
+              <h2 class="course-panel-title">Exams</h2>
+              <p class="course-panel-about">Add your exam dates. What your professor says about each one collects here.</p>
+            </div>
             <form id="exam-form" class="word-form" novalidate>
               <label>
                 <span>Exam</span>
@@ -244,6 +295,7 @@
             <ul id="exam-dates" class="exam-dates"></ul>
             <div id="exam-groups" class="exam-groups"></div>
           </div>
+          </div>
 
           <p id="course-status" class="course-status" role="status"></p>
         </section>
@@ -256,15 +308,36 @@
         <!-- the Flashcards page: every lecture's deck, by course -->
         <section id="decks-page" class="decks-page" hidden>
           <div id="deck-list" class="deck-list">
-            <h1 class="decks-title">Flashcards</h1>
-            <p id="decks-summary" class="decks-summary"></p>
+            <div class="decks-head">
+              <div class="decks-heading">
+                <h1 class="decks-title">Flashcards</h1>
+                <p id="decks-summary" class="decks-summary"></p>
+              </div>
+              <!-- spaced review isn't built yet (1.0), it's here so you can see where it goes -->
+              <button id="review-banner" class="review-banner" type="button" hidden>
+                <span class="review-words"><strong>Review what you missed</strong><span>Cards you miss come back sooner</span></span>
+                <span class="review-go">Review</span>
+              </button>
+            </div>
+            <!-- All, or one course's decks -->
+            <div id="deck-filter" class="deck-filter" role="group" aria-label="Course" hidden></div>
             <div id="deck-groups" class="deck-groups"></div>
           </div>
           <section id="lecture-cards" class="study" hidden>
             <div class="study-top">
-              <button id="study-back" class="text-button" type="button">All decks</button>
-              <h2 id="study-title" class="study-title"></h2>
+              <button id="study-back" class="study-back" type="button">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M12.5 5 7.5 10l5 5" /></svg>
+                All decks
+              </button>
+              <div id="study-modes" class="study-modes" role="tablist" aria-label="How to study">
+                <button type="button" role="tab" aria-selected="true" data-mode="flip">Flip cards</button>
+                <button type="button" role="tab" aria-selected="false" data-mode="match">Match</button>
+                <button type="button" role="tab" aria-selected="false" data-mode="test">Practice test</button>
+              </div>
+              <span id="study-position" class="study-position"></span>
+              <button id="study-share" class="study-share" type="button">Share</button>
             </div>
+            <h2 id="study-title" class="study-title"></h2>
             <div id="cards-body"></div>
             <p class="notes-caution">Made on your Mac by AI. It can get answers wrong, so click a time to hear that part.</p>
           </section>
@@ -314,6 +387,73 @@
           <p id="progress" class="progress"></p>
         </section>
 
+        <!-- Practice tests (Pro): pick what to cover, take it one question at a time, see how it went -->
+        <section id="tests-page" class="tests-page" hidden>
+          <div id="test-setup" class="tests-setup">
+          <div class="tests-main">
+            <div class="page-head">
+              <h1 class="page-title">Make a practice test</h1>
+              <p class="page-about">Every question comes from something your professor said, and links back to that moment.</p>
+            </div>
+            <div class="test-cover" role="radiogroup" aria-label="What to cover">
+              <button type="button" role="radio" aria-checked="true" data-cover="exam">
+                <strong>Before an exam</strong>
+                <span>Everything since the last exam, with what was said to be on it asked first.</span>
+              </button>
+              <button type="button" role="radio" aria-checked="false" data-cover="one">
+                <strong>One lecture</strong>
+                <span>A quick check right after class, about 5 questions.</span>
+              </button>
+            </div>
+            <div class="test-lectures">
+              <p id="test-lectures-title" class="test-label"></p>
+              <div id="test-lecture-list" class="test-lecture-list"></div>
+            </div>
+          </div>
+          <aside class="tests-side">
+            <div class="test-option">
+              <span class="test-label">Questions</span>
+              <div class="test-count" role="radiogroup" aria-label="How many questions">
+                <button type="button" role="radio" aria-checked="true">10</button>
+                <button type="button" role="radio" aria-checked="false">20</button>
+                <button type="button" role="radio" aria-checked="false">30</button>
+              </div>
+            </div>
+            <div class="test-option">
+              <span class="test-label">Kinds of questions</span>
+              <label class="test-check"><input type="checkbox" checked />Multiple choice</label>
+              <label class="test-check"><input type="checkbox" checked />Short answer</label>
+              <label class="test-check"><input type="checkbox" />True or false</label>
+            </div>
+            <div class="test-option">
+              <span class="test-label">Focus topics</span>
+              <label class="test-check"><input type="checkbox" checked />Ask about mine first</label>
+            </div>
+            <button id="make-test" class="study-button primary make-test" type="button">Make the test</button>
+            <button id="prepare-test" class="study-button make-test" type="button" hidden></button>
+            <p id="test-note" class="test-note">Questions come only from what was said in class, and each one links back to that moment.</p>
+          </aside>
+          </div>
+          <!-- taking it -->
+          <section id="test-run" class="test-run" hidden></section>
+          <!-- how it went -->
+          <section id="test-results" class="test-results" hidden></section>
+        </section>
+
+        <!-- Focus topics: what you're struggling with, found in every lecture (coming soon) -->
+        <section id="focus-page" class="focus-page" hidden>
+          <div class="page-head">
+            <h1 class="page-title">Focus topics</h1>
+            <p class="page-about">Every topic your professor taught, followed from lecture to lecture as it gets harder. Star the ones you're struggling with and practice tests ask about them first.</p>
+          </div>
+          <div id="focus-courses" class="deck-filter" role="group" aria-label="Course"></div>
+          <form id="focus-form" class="focus-form">
+            <input id="focus-input" type="search" autocomplete="off" spellcheck="false" placeholder="Find a topic, like partial fractions" aria-label="Find a topic" />
+          </form>
+          <div id="focus-waiting" class="focus-waiting" hidden></div>
+          <div id="focus-list" class="focus-list"></div>
+        </section>
+
         <!-- Home: where you left off, the next exam, and the newest lectures -->
         <section id="home-page" class="home-page">
           <h1 id="home-title" class="home-title">Pick up where you left off</h1>
@@ -331,8 +471,13 @@
         <section id="playback" class="playback" hidden>
           <div class="playback-header">
             <div class="lecture-heading">
+              <p id="lecture-where" class="lecture-where" hidden></p>
               <h2 id="lecture-title" class="lecture-title"></h2>
-              <p id="lecture-when" class="lecture-when"></p>
+              <div class="lecture-meta">
+                <p class="lecture-when-line"><span id="lecture-when" class="lecture-when"></span><span id="lecture-length" class="lecture-length"></span></p>
+                <button id="exam-chip" class="lecture-chip exam" type="button" hidden></button>
+                <button id="mark-chip" class="lecture-chip mark" type="button" title="Play the next mark" hidden></button>
+              </div>
               <div id="title-suggestion" class="title-suggestion"></div>
             </div>
             <div class="playback-actions">
@@ -342,6 +487,70 @@
             </div>
           </div>
           <audio id="player" preload="metadata"></audio>
+          <div class="lecture-body">
+            <!-- the transcript, with what was said about the exam on top -->
+            <div class="lecture-main">
+              <section id="exam-notes" class="exam-notes" hidden>
+                <button id="exam-notes-toggle" class="exam-notes-toggle" type="button" aria-expanded="false" aria-controls="exam-notes-list">
+                  <span>About the exam</span>
+                  <span id="exam-notes-count" class="exam-notes-count"></span>
+                </button>
+                <ol id="exam-notes-list" class="exam-notes-list" hidden></ol>
+              </section>
+              <ol id="transcript" class="transcript"></ol>
+              <button id="back-to-playing" class="text-button back-to-playing" type="button" hidden>Back to playing</button>
+            </div>
+            <!-- next to it when there's room: Notes, Flashcards, Slides. in a narrow window they're tabs with the transcript -->
+            <div class="lecture-rail">
+              <div id="view-switch" class="view-switch" role="tablist" aria-label="Show" hidden>
+                <button type="button" role="tab" aria-selected="true" data-view="transcript">Transcript</button>
+                <button type="button" role="tab" aria-selected="false" data-view="notes" hidden>Notes</button>
+                <button type="button" role="tab" aria-selected="false" data-view="cards" hidden>Flashcards <span id="cards-tab-count" class="tab-count"></span></button>
+                <button type="button" role="tab" aria-selected="false" data-view="slides">Slides</button>
+              </div>
+              <section id="lecture-notes" class="lecture-notes" hidden>
+                <div class="note-styles" role="radiogroup" aria-label="How detailed">
+                  <button type="button" role="radio" aria-checked="true" data-style="short">Short</button>
+                  <button type="button" role="radio" aria-checked="false" data-style="step-by-step">Step by step</button>
+                </div>
+                <div id="notes-body" class="notes-body"></div>
+                <p class="notes-caution">Written on your Mac by AI. It can get numbers wrong, so click a time to hear that part.</p>
+              </section>
+              <!-- this lecture's flashcards (Pro): a quick look, and Study takes you to the Flashcards page -->
+              <section id="rail-cards" class="rail-cards" hidden></section>
+              <!-- the professor's PDF for this lecture -->
+              <section id="lecture-slides" class="lecture-slides" hidden>
+                <div id="slides-empty" class="slides-empty" hidden>
+                  <p>No slides for this lecture yet. Add the PDF your professor posted, or drop it on the window.</p>
+                  <button id="slides-add" class="export-button" type="button">Add slides</button>
+                  <!-- slides already on other lectures in this folder or course (one set of notes, a few videos) -->
+                  <div id="slides-nearby" class="slides-nearby" hidden></div>
+                </div>
+                <div id="slides-view" class="slides-view" hidden>
+                  <button id="slide-stage" class="slide-stage" type="button" title="Click to make it bigger">
+                    <canvas id="slide-canvas" role="img"></canvas>
+                  </button>
+                  <div class="slide-controls">
+                    <button id="slide-prev" class="icon-button" type="button" aria-label="Previous slide">
+                      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+                    </button>
+                    <span id="slide-count" class="slide-count"></span>
+                    <button id="slide-next" class="icon-button" type="button" aria-label="Next slide">
+                      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+                    </button>
+                    <button id="slides-follow" class="text-button" type="button" hidden>Follow the lecture</button>
+                    <span class="slide-controls-gap"></span>
+                    <button id="slides-replace" class="text-button" type="button">Replace</button>
+                    <button id="slides-remove" class="text-button" type="button">Remove</button>
+                  </div>
+                  <!-- what was said while this slide was up (Pro) -->
+                  <div id="slide-said" class="slide-said"></div>
+                </div>
+                <input id="slides-input" type="file" accept="application/pdf,.pdf" hidden />
+              </section>
+            </div>
+          </div>
+          <!-- the player, along the bottom -->
           <div class="player-bar">
             <button id="back" class="player-skip" type="button" aria-label="Back 15 seconds" title="Back 15 seconds">
               <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -361,56 +570,14 @@
                 <text x="12" y="15.4">15</text>
               </svg>
             </button>
-            <span id="current-time" class="player-time">00:00</span>
+            <span id="current-time" class="player-time">0:00</span>
             <div class="scrubber">
               <input id="scrub" type="range" min="0" max="0" step="0.1" value="0" aria-label="Seek" />
               <div id="scrub-marks" class="scrub-marks"></div>
             </div>
-            <span id="total-time" class="player-time">00:00</span>
+            <span id="total-time" class="player-time">0:00</span>
             <button id="speed" class="player-speed" type="button" aria-label="Playback speed" title="Playback speed">1×</button>
           </div>
-          <section id="exam-notes" class="exam-notes" hidden>
-            <button id="exam-notes-toggle" class="exam-notes-toggle" type="button" aria-expanded="false" aria-controls="exam-notes-list">
-              <span>About the exam</span>
-              <span id="exam-notes-count" class="exam-notes-count"></span>
-            </button>
-            <ol id="exam-notes-list" class="exam-notes-list" hidden></ol>
-          </section>
-          <div id="view-switch" class="view-switch" role="tablist" aria-label="Show" hidden>
-            <button type="button" role="tab" aria-selected="true" data-view="transcript">Transcript</button>
-            <button type="button" role="tab" aria-selected="false" data-view="notes" hidden>Notes</button>
-            <button type="button" role="tab" aria-selected="false" data-view="slides">Slides</button>
-          </div>
-          <!-- the professor's PDF for this lecture -->
-          <section id="lecture-slides" class="lecture-slides" hidden>
-            <div id="slides-empty" class="slides-empty" hidden>
-              <p>No slides for this lecture yet. Add the PDF your professor posted, or drop it on the window.</p>
-              <button id="slides-add" class="export-button" type="button">Add slides</button>
-              <!-- slides already on other lectures in this folder or course (one set of notes, a few videos) -->
-              <div id="slides-nearby" class="slides-nearby" hidden></div>
-            </div>
-            <div id="slides-view" class="slides-view" hidden>
-              <button id="slide-stage" class="slide-stage" type="button" title="Click to make it bigger">
-                <canvas id="slide-canvas" role="img"></canvas>
-              </button>
-              <div class="slide-controls">
-                <button id="slide-prev" class="icon-button" type="button" aria-label="Previous slide">
-                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /></svg>
-                </button>
-                <span id="slide-count" class="slide-count"></span>
-                <button id="slide-next" class="icon-button" type="button" aria-label="Next slide">
-                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /></svg>
-                </button>
-                <button id="slides-follow" class="text-button" type="button" hidden>Follow the lecture</button>
-                <span class="slide-controls-gap"></span>
-                <button id="slides-replace" class="text-button" type="button">Replace</button>
-                <button id="slides-remove" class="text-button" type="button">Remove</button>
-              </div>
-              <!-- what was said while this slide was up (Pro) -->
-              <div id="slide-said" class="slide-said"></div>
-            </div>
-            <input id="slides-input" type="file" accept="application/pdf,.pdf" hidden />
-          </section>
           <!-- a slide clicked big, over the whole window -->
           <div id="slide-full" class="slide-full" role="dialog" aria-modal="true" aria-label="Slide" tabindex="-1" hidden>
             <div id="slide-full-scroll" class="slide-full-scroll">
@@ -435,16 +602,6 @@
               <button id="slide-full-close" class="text-button" type="button">Done</button>
             </div>
           </div>
-          <section id="lecture-notes" class="lecture-notes" hidden>
-            <div class="note-styles" role="radiogroup" aria-label="How detailed">
-              <button type="button" role="radio" aria-checked="true" data-style="short">Short</button>
-              <button type="button" role="radio" aria-checked="false" data-style="step-by-step">Step by step</button>
-            </div>
-            <div id="notes-body" class="notes-body"></div>
-            <p class="notes-caution">Written on your Mac by AI. It can get numbers wrong, so click a time to hear that part.</p>
-          </section>
-          <ol id="transcript" class="transcript"></ol>
-          <button id="back-to-playing" class="text-button back-to-playing" type="button" hidden>Back to playing</button>
         </section>
       </main>
       </div>
@@ -477,6 +634,109 @@
         <p id="drop-hint" class="drop-hint"></p>
       </div>
     </div>
+    <!-- ⌘K: search, or ask the assistant to do something (the asking comes in 1.1) -->
+    <dialog id="assistant" class="assistant" aria-label="Search or ask">
+      <form id="assistant-form" class="assistant-bar" method="dialog">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5.5" /><path d="M13 13l4 4" /></svg>
+        <input id="assistant-input" type="text" autocomplete="off" spellcheck="false" placeholder="Search your lectures, or ask Lecture to do something" aria-label="Search or ask" />
+        <kbd>esc</kbd>
+      </form>
+      <div id="assistant-answer" class="assistant-answer" hidden></div>
+      <div class="assistant-asks">
+        <span class="assistant-label">You can also ask</span>
+        <div id="assistant-examples" class="assistant-examples">
+          <button type="button">Put my 7.4 lectures in Unit 7</button>
+          <button type="button">What did he say about the final?</button>
+          <button type="button">Make a practice test for Test 4</button>
+          <button type="button">Delete lectures from before October</button>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- sharing a deck with a classmate (coming soon) -->
+    <dialog id="share-dialog" class="sheet-dialog share-dialog" aria-labelledby="share-title">
+      <div class="share-left">
+        <div>
+          <span class="sheet-kicker">Share</span>
+          <h2 id="share-title" class="sheet-title"></h2>
+        </div>
+        <div class="share-group">
+          <span class="test-label">What to include</span>
+          <label class="test-check"><input id="share-cards" type="checkbox" checked /><span id="share-cards-label">Flashcards</span></label>
+          <label class="test-check"><input type="checkbox" checked />Notes</label>
+          <label class="test-check muted"><input type="checkbox" disabled /><span>Recording and transcript<small>Stays on your Mac. It's your professor's lecture.</small></span></label>
+        </div>
+        <div class="share-group">
+          <span class="test-label">How</span>
+          <div class="share-how" role="radiogroup" aria-label="How to share">
+            <button type="button" role="radio" aria-checked="true"><strong>A link anyone can open</strong><span>Works on any phone or laptop, no app needed</span></button>
+            <button type="button" role="radio" aria-checked="false"><strong>A file for Lecture</strong><span>Opens straight into a classmate's Lecture</span></button>
+          </div>
+        </div>
+        <div class="sheet-buttons">
+          <button type="button" class="study-button" data-close>Cancel</button>
+          <button id="share-go" type="button" class="study-button primary">Copy link</button>
+        </div>
+        <span class="soon-tag">Coming soon</span>
+      </div>
+      <div class="share-right">
+        <span class="test-label">What your classmate sees</span>
+        <div class="share-preview">
+          <div class="share-preview-head">
+            <span id="share-preview-where"></span>
+            <strong id="share-preview-title"></strong>
+          </div>
+          <div class="share-preview-card">
+            <span class="share-preview-side">Question</span>
+            <span id="share-preview-question"></span>
+            <span id="share-preview-count" class="share-preview-count"></span>
+          </div>
+          <div class="share-preview-made">Made with <strong>Lecture</strong>. Record class, get cards like these</div>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- Lecture Pro: what it adds and what it costs (buying comes in 1.0, it's free during the beta) -->
+    <dialog id="pro-dialog" class="sheet-dialog pro-dialog" aria-labelledby="pro-title">
+      <div class="pro-left">
+        <span id="pro-kicker" class="sheet-kicker"></span>
+        <h2 id="pro-title" class="sheet-title">Lecture Pro</h2>
+        <p class="pro-about">Turns every recording into something to study, all on your Mac:</p>
+        <ul class="pro-perks">
+          <li>Notes, short or step by step, with every point linked to its moment</li>
+          <li>Flashcards from each lecture</li>
+          <li>A name for every lecture</li>
+          <li>A warning when a number in the notes wasn't said in class</li>
+          <li>Slides that follow along with the lecture</li>
+          <li>The most accurate speech model</li>
+        </ul>
+      </div>
+      <div class="pro-right">
+        <span class="test-label">Early price</span>
+        <div class="pro-price"><strong>$29</strong><s>$39</s></div>
+        <p class="pro-terms">Pay once and it's yours to keep. A year of updates is included, then $19 a year if you want more.</p>
+        <button id="pro-buy" type="button" class="study-button primary">Get Lecture Pro</button>
+        <button id="pro-key" type="button" class="study-button">I have a license key</button>
+        <button type="button" class="pro-later" data-close>Not now</button>
+      </div>
+    </dialog>
+
+    <!-- What's new in this version -->
+    <dialog id="whats-new" class="sheet-dialog whats-new" aria-labelledby="whats-new-title">
+      <span id="whats-new-version" class="sheet-kicker"></span>
+      <h2 id="whats-new-title" class="sheet-title">What's new</h2>
+      <ul class="whats-new-list">
+        <li><strong>A new look</strong><span>Night-ink blues and ember orange, in dark and light mode.</span></li>
+        <li><strong>Home</strong><span>Pick up the lecture you left off, see your next exam, and your newest lectures.</span></li>
+        <li><strong>The class as you record it</strong><span>A big clock and a timeline of the whole class, with your marks pinned on it.</span></li>
+        <li><strong>Notes, flashcards and slides next to the transcript</strong><span>With the player along the bottom, and your marks and exam moments on it.</span></li>
+        <li><strong>Studying</strong><span>Bigger cards and a dot for each one. Match and practice tests are on their way.</span></li>
+      </ul>
+      <div class="sheet-buttons">
+        <button type="button" class="study-button primary" data-close>Got it</button>
+      </div>
+    </dialog>
+
     <!-- a short note at the bottom, like "Not ready yet" -->
     <p id="toast" class="toast" role="status" hidden></p>
   </body>
