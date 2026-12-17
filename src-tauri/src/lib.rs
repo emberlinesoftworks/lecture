@@ -494,6 +494,7 @@ struct SlidesNearby {
 
 #[derive(serde::Serialize)]
 struct SharedSlides {
+    path: String,
     title: Option<String>,
     recorded_at: u64,
 }
@@ -523,7 +524,7 @@ fn slides_nearby(app: tauri::AppHandle, path: String) -> Result<Vec<SlidesNearby
     for (_, lecture) in nearby {
         let Ok(pdf) = std::fs::read(&lecture.slides) else { continue };
         match choices.iter_mut().find(|(seen, _)| *seen == pdf) {
-            Some((_, first)) => first.also.push(SharedSlides { title: lecture.title, recorded_at: lecture.recorded_at }),
+            Some((_, first)) => first.also.push(SharedSlides { path: lecture.path, title: lecture.title, recorded_at: lecture.recorded_at }),
             None => choices.push((pdf, lecture)),
         }
     }
@@ -1067,6 +1068,13 @@ fn use_model(app: tauri::AppHandle, choice: models::Choice) -> Result<(), String
     models::save_choice(&models_folder(&app)?, choice)
 }
 
+// the page has drawn its first screen
+#[tauri::command]
+fn window_ready(window: tauri::WebviewWindow) {
+    let _ = window.show();
+    let _ = window.set_focus();
+}
+
 // ⌥⌘M
 fn mark_shortcut() -> Shortcut {
     Shortcut::new(Some(Modifiers::ALT | Modifiers::SUPER), Code::KeyM)
@@ -1125,9 +1133,19 @@ fn start(context: tauri::Context<tauri::Wry>, pro_features: Option<tauri::plugin
             if let Err(error) = app.global_shortcut().register(mark_shortcut()) {
                 eprintln!("couldn't register the mark shortcut: {error}");
             }
+            // the window starts hidden and the page shows it once it has drawn (window_ready), so it
+            // never opens as an empty grey box. if the page can't for some reason, it still shows
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(6));
+                if let Some(window) = handle.get_webview_window("main") {
+                    let _ = window.show();
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            window_ready,
             start_recording,
             stop_recording,
             mark_moment,

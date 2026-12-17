@@ -2502,8 +2502,23 @@ async function slidesAdded(path: string, name: string) {
 
 // with no slides yet: the ones on other lectures nearby, one click to use them here too
 const slidesNearby = document.querySelector<HTMLElement>("#slides-nearby")!;
-type SharedSlides = { title: string | null; recorded_at: number };
-type NearbySlides = SharedSlides & { path: string; slides: string; also: SharedSlides[] };
+type SharedSlides = { path: string; title: string | null; recorded_at: number };
+type NearbySlides = SharedSlides & { slides: string; also: SharedSlides[] };
+
+// what a choice is called. lectures from one folder go by the folder ("7.4, all 5 lectures" or
+// "3 lectures in 7.4"), the full names are on hover. a long list from all over gets cut short
+function nearbyName(lectures: SharedSlides[]) {
+  const names = lectures.map((lecture) => lecture.title ?? formatDate(lecture.recorded_at));
+  if (lectures.length < 2) return names[0] ?? "";
+  const folder = placeOfLecture(lectures[0].path);
+  if (folder && lectures.every((lecture) => placeOfLecture(lecture.path) === folder)) {
+    const folderName = folder.split("/").pop();
+    const inFolder = allLectures.filter((lecture) => lecture.folder === folder).length;
+    return lectures.length === inFolder ? `${folderName}, all ${lectures.length} lectures` : `${lectures.length} lectures in ${folderName}`;
+  }
+  if (names.length > 3) return `${names.slice(0, 2).join(", ")} and ${names.length - 2} more`;
+  return joinNames(names);
+}
 
 async function drawNearbySlides() {
   const path = currentPath;
@@ -2528,7 +2543,7 @@ async function drawNearbySlides() {
     // lectures that already share these slides are one choice, named together
     const names = [other, ...other.also].map((lecture) => lecture.title ?? formatDate(lecture.recorded_at));
     const name = names[0];
-    use.textContent = joinNames(names);
+    use.textContent = nearbyName([other, ...other.also]);
     use.title = `Use the slides from ${joinNames(names)}`;
     use.addEventListener("click", async () => {
       try {
@@ -3186,7 +3201,7 @@ async function drawDecks() {
         when.textContent = typeof making === "number" && making > 0 ? `Making flashcards… ${Math.round(making * 100)}%` : "Making flashcards…";
         item.append(words, cancelButton(() => cancelJob("cards", lecture.path)));
       } else {
-        when.textContent = cardsTrouble.get(lecture.path) ?? formatDate(lecture.recorded_at);
+        when.textContent = cardsTrouble.get(lecture.path) ?? shortDate(lecture);
         const make = document.createElement("button");
         make.type = "button";
         make.className = "export-button";
@@ -3219,7 +3234,8 @@ function buildDeck(lecture: LectureSummary, count: number, making: number | stri
   name.textContent = lectureName(lecture);
   const details = document.createElement("span");
   details.className = "deck-details";
-  const when = formatDate(lecture.recorded_at);
+  const when = shortDate(lecture);
+  details.title = formatDate(lecture.recorded_at);
   if (count > 0) {
     details.textContent = `${when} · ${count} ${count === 1 ? "card" : "cards"}`;
   } else {
@@ -3382,17 +3398,21 @@ function showLectureName(title: string | null | undefined) {
   showTitleSuggestion();
 }
 
-// "Dec 14 · 47 min · 3 marks" in the list, the full date is on the lecture itself.
-// an untitled one keeps its time, or three from the same day would look the same
-function lectureDetails(lecture: LectureSummary) {
+// "Dec 14", the year only when it's not this one. lists use this, the full date is on the lecture
+// itself. an untitled lecture keeps its time, or three from the same day would look the same
+function shortDate(lecture: LectureSummary) {
   const when = new Date(lecture.recorded_at * 1000);
-  const date = when.toLocaleString(undefined, {
+  return when.toLocaleString(undefined, {
     month: "short",
     day: "numeric",
     ...(when.getFullYear() !== new Date().getFullYear() ? { year: "numeric" } : {}),
     ...(lecture.title ? {} : { hour: "numeric", minute: "2-digit" }),
   });
-  let details = date;
+}
+
+// "Dec 14 · 47 min · 3 marks"
+function lectureDetails(lecture: LectureSummary) {
+  let details = shortDate(lecture);
   // nothing yet while it's still being transcribed
   if (lecture.duration_ms > 0) details += ` · ${formatLength(lecture.duration_ms)}`;
   if (lecture.mark_count > 0) {
@@ -3986,9 +4006,17 @@ function buildPlace(place: Place, lectures: LectureSummary[]) {
     );
   }
 
-  list.hidden = !open || (own.length === 0 && inside.length === 0);
+  list.hidden = !open;
   for (const inner of inside) list.append(buildPlace(inner, lectures));
   for (const lecture of own) list.append(editing ? buildEditableLecture(lecture) : buildLecture(lecture));
+  // an open folder with nothing in it says so, instead of a gap that could be still loading.
+  // a drop on it still lands in this folder (it's inside it)
+  if (own.length === 0 && inside.length === 0) {
+    const empty = document.createElement("li");
+    empty.className = "folder-empty";
+    empty.textContent = editing ? "Empty. Drag a lecture here" : "No lectures yet";
+    list.append(empty);
+  }
 
   item.append(header, list);
   return item;
@@ -5098,6 +5126,8 @@ async function switchModel(choice: ModelChoice) {
 }
 
 function showSetup(firstLaunch: boolean) {
+  // from Flashcards, Settings would show under the Flashcards tab
+  if (page === "cards") setPage("lectures");
   coursePage.hidden = true;
   setup.hidden = false;
   recorder.hidden = true;
@@ -5272,7 +5302,11 @@ async function recoverLeftovers() {
   }
 }
 
-refreshLectureList().catch((error) => (statusText.textContent = String(error)));
+// the window stays hidden until the list is drawn, so it never opens as an empty grey box.
+// lib.rs shows it anyway after a few seconds if this never gets there
+refreshLectureList()
+  .catch((error) => (statusText.textContent = String(error)))
+  .finally(() => requestAnimationFrame(() => invoke("window_ready").catch(() => {})));
 
 // --- the course page's Exams tab: your exam dates, and what was said about each exam ---
 

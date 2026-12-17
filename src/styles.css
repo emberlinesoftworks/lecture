@@ -820,6 +820,18 @@ li:has(> .lecture-item.open) > .name-suggestion {
   display: none;
 }
 
+/* inside an open folder with nothing in it */
+.folder-empty {
+  padding: 6px 10px;
+  color: var(--text-faint);
+  font-size: 12.5px;
+}
+
+/* gone as soon as something else is in there (a lecture being dragged in, a new folder's name) */
+.folder-empty:not(:only-child) {
+  display: none;
+}
+
 /* a unit's sections step in a little less, so their names keep room */
 .folder-lectures .folder-lectures {
   margin-left: 9px;
@@ -1243,8 +1255,10 @@ body.dragging-lecture * {
 
 /* In use, or Downloaded for one you can switch to */
 .model-choice-state {
+  flex: none;
   color: var(--text-muted);
   font-size: 12.5px;
+  white-space: nowrap;
 }
 
 .model-choice[aria-checked="true"] .model-choice-state {
@@ -3202,8 +3216,32 @@ body.dragging-lecture * {
 }
 
 .about summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  list-style: none;
   cursor: pointer;
   color: var(--text-muted);
+}
+
+/* the same chevron as the folders: points right, turns down when open */
+.about summary::-webkit-details-marker {
+  display: none;
+}
+
+.about summary::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform 160ms var(--ease-out);
+}
+
+.about details[open] > summary::before,
+.about[open] > summary::before {
+  transform: rotate(45deg);
 }
 
 .about > summary {
