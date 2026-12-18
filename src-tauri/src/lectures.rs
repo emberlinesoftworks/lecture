@@ -107,10 +107,58 @@ pub fn write_safely(path: &Path, contents: impl AsRef<[u8]>) -> Result<(), Strin
     part.push(".part");
     let part = PathBuf::from(part);
     fs::write(&part, contents).map_err(|e| e.to_string())?;
+    // a transcript that changes is read fresh next time, whatever its time and size say
+    if path.extension().is_some_and(|ext| ext == "json") {
+        forget_kept(&path.with_extension("wav"));
+    }
     fs::rename(&part, path).map_err(|e| {
         fs::remove_file(&part).ok();
         e.to_string()
     })
+}
+
+// --- transcripts kept in memory ---
+// the lecture list, search and the exam notes read every transcript, and with hundreds of
+// lectures reading them all from disk each time was the slow part. each one is kept after it's
+// first read, and read again only when its file changed (its time or its size), or when the app
+// wrote it
+
+pub type Stamp = (Option<std::time::SystemTime>, u64);
+
+static KEPT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf, (Stamp, std::sync::Arc<Transcript>)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn kept() -> std::sync::MutexGuard<'static, std::collections::HashMap<PathBuf, (Stamp, std::sync::Arc<Transcript>)>> {
+    KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub fn stamp_of(path: &Path) -> Option<Stamp> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
+fn forget_kept(wav_path: &Path) {
+    kept().remove(wav_path);
+}
+
+// the transcript, from memory when it hasn't changed. for reading only: anything that changes
+// a transcript loads its own copy (load_transcript) and saves it
+pub fn kept_transcript(wav_path: &Path) -> Result<std::sync::Arc<Transcript>, String> {
+    let stamp = stamp_of(&wav_path.with_extension("json")).ok_or("This lecture doesn't have a transcript yet")?;
+    if let Some((saved, transcript)) = kept().get(wav_path) {
+        if *saved == stamp {
+            return Ok(transcript.clone());
+        }
+    }
+    let transcript = std::sync::Arc::new(load_transcript(wav_path)?);
+    kept().insert(wav_path.to_path_buf(), (stamp, transcript.clone()));
+    Ok(transcript)
+}
+
+// lectures that moved or went: their copies go, so memory doesn't keep growing
+fn keep_only(lectures: &[PathBuf]) {
+    let here: std::collections::HashSet<&PathBuf> = lectures.iter().collect();
+    kept().retain(|path, _| here.contains(path));
 }
 
 // the times every lecture is named after, in every folder, so a new one never takes one.
@@ -136,7 +184,8 @@ pub fn leftover_recordings(root: &Path, recording_now: Option<&Path>) -> Vec<(Pa
             }
         }
         for wav in recordings_in(&folder) {
-            if wav.with_extension("json").exists() || Some(wav.as_path()) == recording_now {
+            // one kept smaller is never a leftover, even if its transcript went missing
+            if wav.with_extension("json").exists() || wav.with_extension("m4a").exists() || Some(wav.as_path()) == recording_now {
                 continue;
             }
             if repair_wav_header(&wav).is_err() {
@@ -213,6 +262,8 @@ fn saved_with(wav_path: &Path) -> Vec<PathBuf> {
         wav_path.with_extension("original.json"),
         wav_path.with_extension("md"),
         wav_path.with_extension("slides.pdf"),
+        // the sound, when the lecture's kept smaller (shrink.rs)
+        wav_path.with_extension("m4a"),
         wav_path.to_path_buf(),
     ]
     .into_iter()
@@ -597,6 +648,10 @@ fn file_name(path: &Path) -> String {
 // how long the recording really is, from the wav header (only reads a few bytes).
 // the last line's end time can be off by a few seconds since nothing is said at the very end
 fn audio_length_ms(wav_path: &Path) -> Option<i64> {
+    // one kept smaller (Settings) has its sound in the .m4a
+    if crate::shrink::is_smaller(wav_path) {
+        return crate::shrink::length_ms(wav_path);
+    }
     let reader = hound::WavReader::open(wav_path).ok()?;
     let rate = reader.spec().sample_rate as i64;
     (rate > 0).then(|| reader.duration() as i64 * 1000 / rate)
@@ -604,10 +659,12 @@ fn audio_length_ms(wav_path: &Path) -> Option<i64> {
 
 // every recording in the folder that has a transcript, newest first
 pub fn list_lectures(folder: &Path) -> Vec<LectureSummary> {
-    let mut lectures: Vec<LectureSummary> = lecture_files(folder)
+    let files = lecture_files(folder);
+    keep_only(&files);
+    let mut lectures: Vec<LectureSummary> = files
         .into_iter()
         .filter_map(|wav_path| {
-            let transcript = load_transcript(&wav_path).ok()?;
+            let transcript = kept_transcript(&wav_path).ok()?;
             Some(LectureSummary {
                 path: wav_path.display().to_string(),
                 title: transcript.title.clone(),
@@ -646,7 +703,7 @@ pub fn search(folder: &Path, query: &str) -> Vec<SearchHit> {
 
     let mut hits = Vec::new();
     for lecture in list_lectures(folder) {
-        let Ok(transcript) = load_transcript(Path::new(&lecture.path)) else { continue };
+        let Ok(transcript) = kept_transcript(Path::new(&lecture.path)) else { continue };
 
         for (line_index, line) in transcript.lines.iter().enumerate() {
             if !line.hidden && line.text.to_lowercase().contains(&query) {
@@ -789,6 +846,23 @@ fn format_time(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kept_transcript_is_read_again_when_it_changes() {
+        let folder = std::env::temp_dir().join(format!("lecture-kept-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let wav = folder.join("lecture-1700000000.wav");
+        fs::write(wav.with_extension("json"), r#"{"lines":[{"start_ms":0,"end_ms":1000,"text":"first"}],"marks":[]}"#).unwrap();
+        assert_eq!(kept_transcript(&wav).unwrap().lines[0].text, "first");
+        // written by the app: read fresh
+        write_safely(&wav.with_extension("json"), r#"{"lines":[{"start_ms":0,"end_ms":1000,"text":"again"}],"marks":[]}"#).unwrap();
+        assert_eq!(kept_transcript(&wav).unwrap().lines[0].text, "again");
+        // changed some other way (a different size): read fresh too
+        fs::write(wav.with_extension("json"), r#"{"lines":[{"start_ms":0,"end_ms":1000,"text":"third time"}],"marks":[]}"#).unwrap();
+        assert_eq!(kept_transcript(&wav).unwrap().lines[0].text, "third time");
+        let _ = fs::remove_dir_all(&folder);
+    }
 
     fn empty_folder(name: &str) -> PathBuf {
         let folder = std::env::temp_dir().join(format!("lecture-organize-{name}-{}", std::process::id()));

@@ -51,6 +51,11 @@ pub fn already_have<'a>(lectures: &'a [LectureSummary], source: &Path) -> Option
     }
     let dropped = loudness(&first_seconds(source).ok()?);
     close.into_iter().find(|lecture| {
+        // one kept smaller has its sound in the .m4a
+        let wav = Path::new(&lecture.path);
+        if crate::shrink::is_smaller(wav) {
+            return first_seconds(&crate::shrink::smaller_file(wav)).is_ok_and(|samples| same_sound(&dropped, &loudness(&samples)));
+        }
         let Ok(reader) = hound::WavReader::open(&lecture.path) else { return false };
         let samples: Vec<f32> = reader
             .into_samples::<i16>()
@@ -165,6 +170,27 @@ pub fn sound_to_wav(source: &Path, wav_path: &Path) -> Result<i64, String> {
         return Err(format!("{name} has no sound"));
     }
     Ok(written * 1000 / SAVE_RATE as i64)
+}
+
+// all of a file's sound, mono at 16 kHz (a lecture kept smaller is read this way)
+pub fn all_samples(source: &Path) -> Result<Vec<f32>, String> {
+    let mut samples = Vec::new();
+    read_sound(source, |sample| {
+        samples.push(sample);
+        true
+    })?;
+    Ok(samples)
+}
+
+// whether a file's sound can be read at all (its first second)
+pub fn opens(source: &Path) -> bool {
+    let mut heard = 0;
+    read_sound(source, |_| {
+        heard += 1;
+        heard < SAVE_RATE as usize
+    })
+    .is_ok()
+        && heard > 0
 }
 
 // just the first 30 seconds, for comparing

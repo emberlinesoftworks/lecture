@@ -10,6 +10,7 @@ pub mod live;
 pub mod marks;
 pub mod models;
 mod recorder;
+pub mod shrink;
 pub mod silence;
 pub mod transcriber;
 
@@ -272,6 +273,34 @@ async fn pick_recordings(app: tauri::AppHandle) -> Vec<String> {
         .blocking_pick_files()
         .unwrap_or_default();
     picked.into_iter().filter_map(|file| file.into_path().ok()).map(|path| path.display().to_string()).collect()
+}
+
+// Share: the study page the window made (flashcards and notes in one .html file). you pick where
+// it goes, then Finder shows it so it's easy to AirDrop or attach. None if you closed the window
+// without saving. the biggest deck is well under this
+const MOST_SHARED_PAGE_BYTES: usize = 20 * 1024 * 1024;
+
+#[tauri::command]
+async fn save_shared_page(app: tauri::AppHandle, name: String, html: String) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    if html.len() > MOST_SHARED_PAGE_BYTES {
+        return Err("That's too much to put on one page".into());
+    }
+    // only a plain file name, the save window picks the folder
+    let name: String = name.chars().filter(|c| !matches!(c, '/' | '\\' | ':') && !c.is_control()).collect();
+    let name = if name.trim().is_empty() { "Lecture study page.html".to_string() } else { name };
+    let picked = app
+        .dialog()
+        .file()
+        .set_title("Save the study page")
+        .set_file_name(&name)
+        .add_filter("Web page", &["html"])
+        .blocking_save_file();
+    let Some(path) = picked.and_then(|file| file.into_path().ok()) else { return Ok(None) };
+    let path = if path.extension().is_some_and(|ext| ext == "html") { path } else { path.with_extension("html") };
+    lectures::write_safely(&path, html.as_bytes())?;
+    let _ = tauri_plugin_opener::reveal_item_in_dir(&path);
+    Ok(Some(path.display().to_string()))
 }
 
 // a video or audio file you dropped on the window becomes a lecture in the Save to folder.
@@ -574,6 +603,7 @@ fn urlencoding_decode(text: &str) -> String {
 
 #[tauri::command]
 fn delete_lecture(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    let _files = files_lock();
     lectures::delete_lecture(&lecture_file(&app, &path)?)?;
     // anything else kept about it (Pro's notes and flashcards) can go too
     let _ = app.emit("lecture-deleted", path);
@@ -589,6 +619,7 @@ fn rename_lecture(app: tauri::AppHandle, path: String, title: String) -> Result<
 #[tauri::command]
 fn move_lecture(app: tauri::AppHandle, path: String, folder: Option<String>) -> Result<String, String> {
     let to_folder = lecture_subfolder(&app, folder.as_deref())?;
+    let _files = files_lock();
     let new_path = lectures::move_lecture(&lecture_file(&app, &path)?, &to_folder)?;
     Ok(new_path.display().to_string())
 }
@@ -617,7 +648,7 @@ fn save_order(app: tauri::AppHandle, folder: Option<String>, files: Vec<String>)
 }
 
 #[tauri::command]
-fn list_places(app: tauri::AppHandle) -> Result<Vec<lectures::Place>, String> {
+async fn list_places(app: tauri::AppHandle) -> Result<Vec<lectures::Place>, String> {
     Ok(lectures::list_places(&lecture_folder(&app)?))
 }
 
@@ -625,6 +656,7 @@ fn list_places(app: tauri::AppHandle) -> Result<Vec<lectures::Place>, String> {
 // drags a folder into a course or a top level folder, or back out to the top (into: none)
 #[tauri::command]
 fn move_place(app: tauri::AppHandle, path: String, into: Option<String>) -> Result<String, String> {
+    let _files = files_lock();
     lectures::move_place(&lecture_folder(&app)?, &path, into.as_deref())
 }
 
@@ -658,11 +690,13 @@ fn make_folder(app: tauri::AppHandle, folder: String) -> Result<(), String> {
 
 #[tauri::command]
 fn rename_place(app: tauri::AppHandle, path: String, new_name: String) -> Result<String, String> {
+    let _files = files_lock();
     lectures::rename_place(&lecture_folder(&app)?, &path, &new_name)
 }
 
 #[tauri::command]
 fn delete_place(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    let _files = files_lock();
     lectures::delete_place(&lecture_folder(&app)?, &path)
 }
 
@@ -810,8 +844,9 @@ fn rename_exam(app: tauri::AppHandle, folder: String, old: String, name: String,
 
 // the course page's exam list: what was said about each exam, across every lecture in the course.
 // today and minutes_behind_utc come from the window so dates are in your time zone
+// async ones like this run off the window's own thread, so reading a big library never freezes it
 #[tauri::command]
-fn course_exam_notes(
+async fn course_exam_notes(
     app: tauri::AppHandle,
     folder: String,
     today: String,
@@ -999,7 +1034,7 @@ fn busy_with_whisper(app: &tauri::AppHandle) -> bool {
 }
 
 #[tauri::command]
-fn list_lectures(app: tauri::AppHandle) -> Result<Vec<LectureSummary>, String> {
+async fn list_lectures(app: tauri::AppHandle) -> Result<Vec<LectureSummary>, String> {
     Ok(lectures::list_lectures(&lecture_folder(&app)?))
 }
 
@@ -1015,7 +1050,7 @@ fn open_lecture(app: tauri::AppHandle, path: String) -> Result<Transcript, Strin
 }
 
 #[tauri::command]
-fn search_lectures(app: tauri::AppHandle, query: String) -> Result<Vec<SearchHit>, String> {
+async fn search_lectures(app: tauri::AppHandle, query: String) -> Result<Vec<SearchHit>, String> {
     Ok(lectures::search(&lecture_folder(&app)?, &query))
 }
 
@@ -1025,6 +1060,137 @@ fn export_lecture(app: tauri::AppHandle, path: String, title: String, math: bool
     let markdown_path = lectures::export_markdown(&lecture_file(&app, &path)?, &title, math)?;
     tauri_plugin_opener::reveal_item_in_dir(&markdown_path).map_err(|e| e.to_string())?;
     Ok(markdown_path.display().to_string())
+}
+
+// --- Smaller recordings (Settings): classes older than two weeks kept as AAC (shrink.rs) ---
+
+static SMALLER_RECORDINGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// look now instead of at the next check (it was just turned on)
+static CHECK_SMALLER_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// held while lectures' files are moved, deleted, or swapped for their smaller copy, so a class
+// can't be made smaller halfway through a move
+static LECTURE_FILES: Mutex<()> = Mutex::new(());
+// the lecture open in the window. it could be playing, so it's left as it is
+static OPEN_SOUND: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+fn files_lock() -> std::sync::MutexGuard<'static, ()> {
+    LECTURE_FILES.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn open_sound() -> Option<PathBuf> {
+    OPEN_SOUND.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+}
+
+fn seconds_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs())
+}
+
+// the file a lecture's sound is in (the .m4a for a class kept smaller). the window asks when it
+// opens a lecture, which is also how the app knows which one is open
+#[tauri::command]
+fn sound_file(app: tauri::AppHandle, path: String) -> Result<String, String> {
+    let wav_path = lecture_file(&app, &path)?;
+    *OPEN_SOUND.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(wav_path.clone());
+    Ok(shrink::sound_file(&wav_path).display().to_string())
+}
+
+#[tauri::command]
+fn set_smaller_recordings(app: tauri::AppHandle, on: bool) -> Result<(), String> {
+    if on && !cfg!(target_os = "macos") {
+        return Err("Smaller recordings only work on a Mac for now".into());
+    }
+    models::save_smaller_recordings(&models_folder(&app)?, on)?;
+    SMALLER_RECORDINGS.store(on, std::sync::atomic::Ordering::SeqCst);
+    if on {
+        CHECK_SMALLER_NOW.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn smaller_recordings_status(app: tauri::AppHandle) -> Result<shrink::Status, String> {
+    let on = SMALLER_RECORDINGS.load(std::sync::atomic::Ordering::SeqCst);
+    Ok(shrink::status(&lecture_folder(&app)?, on, seconds_now(), open_sound().as_deref()))
+}
+
+// class, a file transcribing, or quitting: making classes smaller waits
+fn too_busy_to_shrink(app: &tauri::AppHandle) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    let recording = app.state::<AppState>().recording.lock().map(|recording| recording.is_some()).unwrap_or(true);
+    recording || TRANSCRIBING_FILE.load(SeqCst) || QUITTING.load(SeqCst)
+}
+
+// runs the whole time the app is open: a minute and a half after launch, then every 20 minutes
+// (or right away when it's turned on), it makes the classes older than two weeks smaller, one at
+// a time, while your Mac is free. one that doesn't work out is left full size and not tried
+// again until the next launch
+fn keep_recordings_small(app: tauri::AppHandle) {
+    use std::sync::atomic::Ordering::SeqCst;
+    use std::time::{Duration, Instant};
+    SMALLER_RECORDINGS.store(models_folder(&app).is_ok_and(|folder| models::smaller_recordings(&folder)), SeqCst);
+    let mut next_look = Instant::now() + Duration::from_secs(90);
+    let mut gave_up: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    loop {
+        std::thread::sleep(Duration::from_secs(5));
+        if QUITTING.load(SeqCst) {
+            return;
+        }
+        let asked = CHECK_SMALLER_NOW.swap(false, SeqCst);
+        if !asked && Instant::now() < next_look {
+            continue;
+        }
+        next_look = Instant::now() + Duration::from_secs(20 * 60);
+        if !SMALLER_RECORDINGS.load(SeqCst) {
+            continue;
+        }
+        if too_busy_to_shrink(&app) {
+            // look again soon instead of in 20 minutes
+            next_look = Instant::now() + Duration::from_secs(60);
+            continue;
+        }
+        let Ok(root) = lecture_folder(&app) else { continue };
+        shrink::clear_half_made(&root);
+        let is_open = |wav: &std::path::Path| open_sound().is_some_and(|open| open.file_name() == wav.file_name());
+        for wav in shrink::waiting(&root, seconds_now(), open_sound().as_deref()) {
+            if !SMALLER_RECORDINGS.load(SeqCst) || too_busy_to_shrink(&app) {
+                next_look = Instant::now() + Duration::from_secs(60);
+                break;
+            }
+            if gave_up.contains(&wav) || is_open(&wav) {
+                continue;
+            }
+            let copy = match shrink::make_copy(&wav, &shrink::afconvert) {
+                Ok(Some(copy)) => copy,
+                Ok(None) => continue,
+                Err(error) => {
+                    eprintln!("[smaller] left {} as it is: {error}", wav.display());
+                    gave_up.insert(wav);
+                    continue;
+                }
+            };
+            let swapped = {
+                let _files = files_lock();
+                // opened while its copy was being made: it waits for next time
+                if is_open(&wav) {
+                    if copy != shrink::smaller_file(&wav) {
+                        let _ = std::fs::remove_file(&copy);
+                    }
+                    continue;
+                }
+                shrink::swap_in(&wav, &copy)
+            };
+            match swapped {
+                Ok(saved) => {
+                    eprintln!("[smaller] {} is {} MB smaller", wav.display(), saved / 1_000_000);
+                    let _ = app.emit("recording-smaller", wav.display().to_string());
+                }
+                Err(error) => {
+                    eprintln!("[smaller] left {} as it is: {error}", wav.display());
+                    gave_up.insert(wav);
+                }
+            }
+        }
+    }
 }
 
 // the full speed switch on the Speech model screen
@@ -1133,6 +1299,9 @@ fn start(context: tauri::Context<tauri::Wry>, pro_features: Option<tauri::plugin
             if let Err(error) = app.global_shortcut().register(mark_shortcut()) {
                 eprintln!("couldn't register the mark shortcut: {error}");
             }
+            // classes older than two weeks get smaller in the background, if that's on
+            let shrinking = app.handle().clone();
+            std::thread::spawn(move || keep_recordings_small(shrinking));
             // the window starts hidden and the page shows it once it has drawn (window_ready), so it
             // never opens as an empty grey box. if the page can't for some reason, it still shows
             let handle = app.handle().clone();
@@ -1173,6 +1342,10 @@ fn start(context: tauri::Context<tauri::Wry>, pro_features: Option<tauri::plugin
             set_class_date,
             leftover_recordings,
             set_full_speed,
+            sound_file,
+            save_shared_page,
+            set_smaller_recordings,
+            smaller_recordings_status,
             already_imported,
             rename_exam,
             cross_check,

@@ -170,11 +170,12 @@
               </div>
               <button id="language-model-button" class="setup-back language-model-button" type="button">Download</button>
             </div>
-            <!-- not built yet (1.0): shown so you can see where they'll go -->
+            <!-- Smaller recordings: classes older than two weeks kept as AAC (shrink.rs) -->
             <div class="settings-card settings-only">
               <span class="settings-card-words">
                 <span class="full-speed-name">Smaller recordings</span>
                 <span class="full-speed-note">Classes older than two weeks are kept as smaller audio, about 25 MB instead of 144 MB. They sound the same.</span>
+                <span id="smaller-note" class="full-speed-note smaller-note" hidden></span>
               </span>
               <button id="smaller-recordings" class="switch" type="button" role="switch" aria-checked="false" aria-label="Smaller recordings"><span></span></button>
             </div>
@@ -220,6 +221,12 @@
             <details class="about-licenses">
               <summary>Open-source licenses</summary>
               <pre id="about-licenses" class="about-licenses-text"></pre>
+            </details>
+            <!-- every Rust crate and JavaScript package inside the app, made by
+                 scripts/third_party_licenses.py. it's big, so it loads when opened -->
+            <details id="about-every-library" class="about-licenses">
+              <summary>Every library, with its license</summary>
+              <pre id="about-every-library-text" class="about-licenses-text"></pre>
             </details>
           </details>
         </section>
@@ -313,14 +320,19 @@
                 <h1 class="decks-title">Flashcards</h1>
                 <p id="decks-summary" class="decks-summary"></p>
               </div>
-              <!-- spaced review isn't built yet (1.0), it's here so you can see where it goes -->
+              <!-- Review: cards from every deck on a schedule. the ones you miss come back sooner -->
               <button id="review-banner" class="review-banner" type="button" hidden>
-                <span class="review-words"><strong>Review what you missed</strong><span>Cards you miss come back sooner</span></span>
+                <span class="review-words"><strong>Review</strong><span>Cards you miss come back sooner</span></span>
                 <span class="review-go">Review</span>
               </button>
             </div>
             <!-- All, or one course's decks -->
             <div id="deck-filter" class="deck-filter" role="group" aria-label="Course" hidden></div>
+            <!-- finding one deck in hundreds, and opening or closing every box -->
+            <div id="deck-bar" class="focus-bar deck-bar" hidden>
+              <input id="deck-find" class="deck-find" type="search" placeholder="Find a deck" aria-label="Find a deck by its lecture's name" />
+              <button id="deck-all" class="focus-all" type="button">Open all</button>
+            </div>
             <div id="deck-groups" class="deck-groups"></div>
           </div>
           <section id="lecture-cards" class="study" hidden>
@@ -339,7 +351,20 @@
             </div>
             <h2 id="study-title" class="study-title"></h2>
             <div id="cards-body"></div>
-            <p class="notes-caution">Made on your Mac by AI. It can get answers wrong, so click a time to hear that part.</p>
+            <p class="notes-caution">Made and double-checked on your Mac by AI. It can still get answers wrong, so click a time to hear that part.</p>
+          </section>
+          <!-- Review: today's cards from every deck, one at a time -->
+          <section id="review" class="study review" hidden>
+            <div class="study-top">
+              <button id="review-back" class="study-back" type="button">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M12.5 5 7.5 10l5 5" /></svg>
+                All decks
+              </button>
+              <span id="review-position" class="study-position"></span>
+            </div>
+            <h2 id="review-title" class="study-title">Review</h2>
+            <div id="review-body"></div>
+            <p class="notes-caution">Made and double-checked on your Mac by AI. It can still get answers wrong, so click a time to hear that part.</p>
           </section>
         </section>
 
@@ -395,6 +420,7 @@
               <h1 class="page-title">Make a practice test</h1>
               <p class="page-about">Every question comes from something your professor said, and links back to that moment.</p>
             </div>
+            <div id="test-courses" class="deck-filter" role="group" aria-label="Course" hidden></div>
             <div class="test-cover" role="radiogroup" aria-label="What to cover">
               <button type="button" role="radio" aria-checked="true" data-cover="exam">
                 <strong>Before an exam</strong>
@@ -406,7 +432,10 @@
               </button>
             </div>
             <div class="test-lectures">
-              <p id="test-lectures-title" class="test-label"></p>
+              <div class="test-lectures-head">
+                <p id="test-lectures-title" class="test-label"></p>
+                <div id="test-quick" class="test-quick" role="group" aria-label="Pick"></div>
+              </div>
               <div id="test-lecture-list" class="test-lecture-list"></div>
             </div>
           </div>
@@ -440,7 +469,7 @@
           <section id="test-results" class="test-results" hidden></section>
         </section>
 
-        <!-- Focus topics: what you're struggling with, found in every lecture (coming soon) -->
+        <!-- Focus topics: every topic in a course's lectures, in a box for each section -->
         <section id="focus-page" class="focus-page" hidden>
           <div class="page-head">
             <h1 class="page-title">Focus topics</h1>
@@ -634,7 +663,7 @@
         <p id="drop-hint" class="drop-hint"></p>
       </div>
     </div>
-    <!-- ⌘K: search, or ask the assistant to do something (the asking comes in 1.1) -->
+    <!-- ⌘K: search, or ask Lecture to do something (Pro). it shows its plan before doing anything -->
     <dialog id="assistant" class="assistant" aria-label="Search or ask">
       <form id="assistant-form" class="assistant-bar" method="dialog">
         <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5.5" /><path d="M13 13l4 4" /></svg>
@@ -648,12 +677,14 @@
           <button type="button">Put my 7.4 lectures in Unit 7</button>
           <button type="button">What did he say about the final?</button>
           <button type="button">Make a practice test for Test 4</button>
+          <button type="button">Review my flashcards</button>
+          <button type="button">Check the card on my screen</button>
           <button type="button">Delete lectures from before October</button>
         </div>
       </div>
     </dialog>
 
-    <!-- sharing a deck with a classmate (coming soon) -->
+    <!-- sharing a deck with a classmate: a page anyone can open. a file for Lecture is coming -->
     <dialog id="share-dialog" class="sheet-dialog share-dialog" aria-labelledby="share-title">
       <div class="share-left">
         <div>
@@ -663,21 +694,21 @@
         <div class="share-group">
           <span class="test-label">What to include</span>
           <label class="test-check"><input id="share-cards" type="checkbox" checked /><span id="share-cards-label">Flashcards</span></label>
-          <label class="test-check"><input type="checkbox" checked />Notes</label>
+          <label class="test-check"><input id="share-notes" type="checkbox" checked /><span id="share-notes-label">Notes</span></label>
           <label class="test-check muted"><input type="checkbox" disabled /><span>Recording and transcript<small>Stays on your Mac. It's your professor's lecture.</small></span></label>
         </div>
         <div class="share-group">
           <span class="test-label">How</span>
           <div class="share-how" role="radiogroup" aria-label="How to share">
-            <button type="button" role="radio" aria-checked="true"><strong>A link anyone can open</strong><span>Works on any phone or laptop, no app needed</span></button>
+            <button type="button" role="radio" aria-checked="true"><strong>A page anyone can open</strong><span>Send it by AirDrop, Messages or email. Opens on any phone or laptop, no app needed</span></button>
             <button type="button" role="radio" aria-checked="false"><strong>A file for Lecture</strong><span>Opens straight into a classmate's Lecture</span></button>
           </div>
         </div>
         <div class="sheet-buttons">
           <button type="button" class="study-button" data-close>Cancel</button>
-          <button id="share-go" type="button" class="study-button primary">Copy link</button>
+          <button id="share-go" type="button" class="study-button primary">Save the page</button>
         </div>
-        <span class="soon-tag">Coming soon</span>
+        <span id="share-soon" class="soon-tag" hidden>Coming soon</span>
       </div>
       <div class="share-right">
         <span class="test-label">What your classmate sees</span>

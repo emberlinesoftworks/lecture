@@ -27,4 +27,14 @@ export default defineConfig(() => ({
       ignored: ["**/src-tauri/**"],
     },
   },
+  // the math box (mathpad.ts) is big, but it's its own file that only loads when a practice
+  // test needs it, and everything here comes off the mac's own disk. so no warning about it
+  build: {
+    chunkSizeWarningLimit: 900,
+  },
+  // ready when the dev server starts. found later, in the middle of a test, vite would reload
+  // the window to add it
+  optimizeDeps: {
+    include: ["mathlive"],
+  },
 }));

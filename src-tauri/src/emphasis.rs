@@ -436,6 +436,28 @@ pub fn sorted_notes(lines: &[Segment], file: &str, lecture_day: &str, course: &C
     sorted
 }
 
+// what sorted_notes found in each lecture, kept until the transcript, the day it was given or
+// the course's exams change. the Home and Practice tests pages ask for every course's notes,
+// and finding them again in hundreds of lectures each time was slow
+type FoundKey = (std::path::PathBuf, Option<crate::lectures::Stamp>, String, String);
+static FOUND: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<FoundKey, Vec<SortedNote>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn found_notes(wav: &std::path::Path, lines: &[Segment], file: &str, lecture_day: &str, course: &Course) -> Vec<SortedNote> {
+    // the parts of the course that change what's found: its exams and where you put notes
+    let exams = serde_json::to_string(&(&course.exams, &course.exam_choices)).unwrap_or_default();
+    let key = (wav.to_path_buf(), crate::lectures::stamp_of(&wav.with_extension("json")), lecture_day.to_string(), exams);
+    let mut found = FOUND.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(notes) = found.get(&key) {
+        return notes.clone();
+    }
+    // one entry a lecture: an older one for it is out of date now
+    found.retain(|(path, ..), _| path != wav);
+    let notes = sorted_notes(lines, file, lecture_day, course);
+    found.insert(key, notes.clone());
+    notes
+}
+
 pub fn course_notes(folder: &std::path::Path, course: &Course, today: &str, minutes_behind_utc: i64) -> Vec<ExamGroup> {
     let wavs = crate::lectures::recordings_in_and_below(folder);
 
@@ -447,12 +469,12 @@ pub fn course_notes(folder: &std::path::Path, course: &Course, today: &str, minu
         .collect();
 
     for wav in wavs {
-        let Ok(transcript) = crate::lectures::load_transcript(&wav) else { continue };
+        let Ok(transcript) = crate::lectures::kept_transcript(&wav) else { continue };
         // the class date if you set one, so an October lecture added in December sorts as October
         let recorded_at = crate::lectures::class_time(&wav, &transcript);
         let file = wav.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         let lecture_day = day_of(recorded_at, minutes_behind_utc);
-        for sorted in sorted_notes(&transcript.lines, &file, &lecture_day, course) {
+        for sorted in found_notes(&wav, &transcript.lines, &file, &lecture_day, course) {
             let note = &sorted.note;
             for name in &note.exams {
                 let index = match groups.iter().position(|group| exam_key(&group.name) == exam_key(name)) {

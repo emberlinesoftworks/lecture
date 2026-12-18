@@ -9,3 +9,6 @@ declare module "*?raw" {
   const text: string;
   export default text;
 }
+
+// a stylesheet imported for what it does: mathlive's fonts, bundled with the app
+declare module "mathlive/fonts.css";

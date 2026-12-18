@@ -533,6 +533,11 @@ fn capitalize(line: &str) -> String {
 
 // read the WAV we recorded and turn it into 16k mono floats for whisper
 pub fn load_audio(wav_path: &Path) -> Result<Vec<f32>, String> {
+    // a lecture kept smaller (Settings) has its sound in the .m4a, already 16k mono
+    if crate::shrink::is_smaller(wav_path) {
+        let samples = crate::shrink::samples(wav_path)?;
+        return Ok(downsample(&samples, crate::recorder::SAVE_RATE, WHISPER_SAMPLE_RATE));
+    }
     let mut reader = hound::WavReader::open(wav_path).map_err(|e| format!("couldn't open recording: {e}"))?;
     let sample_rate = reader.spec().sample_rate;
     let samples: Vec<f32> = reader

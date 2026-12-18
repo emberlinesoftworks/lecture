@@ -696,10 +696,6 @@ function notReadyYet() {
   showToast("Not ready yet, coming in 1.0");
 }
 
-// for the ones on the roadmap after 1.0 (1.1), or not given a version yet (soon)
-function notReadyUntil(when: string) {
-  return () => showToast(`Not ready yet, coming ${when}`);
-}
 
 // the last lecture you opened, by file name like the listening spots, so moving it doesn't lose it
 function rememberLastLecture(path: string) {
@@ -1004,6 +1000,9 @@ listen<boolean>("transcription-resting", (event) => {
 });
 
 // each line is a button, clicking it jumps the audio to when that was said
+// lecture → the file its sound is in, when that's not the .wav (a class kept smaller)
+const soundFiles = new Map<string, string>();
+
 function showTranscript(audioPath: string, transcript: Transcript) {
   rememberSpot();
   currentPath = audioPath;
@@ -1035,7 +1034,7 @@ function showTranscript(audioPath: string, transcript: Transcript) {
   shownExamNotes = [];
   showLectureWhere();
   showLectureChips();
-  player.src = convertFileSrc(audioPath);
+  player.src = convertFileSrc(soundFiles.get(audioPath) ?? audioPath);
   scrubber.value = "0";
   updateScrubFill();
   playback.hidden = segments.length === 0;
@@ -1975,7 +1974,7 @@ transcriptList.addEventListener("scroll", () => {
 
 function playFrom(index: number) {
   player.currentTime = segments[index].start_ms / 1000;
-  player.play();
+  player.play().catch(() => {});
   followAgain();
 }
 
@@ -2049,7 +2048,7 @@ player.addEventListener("timeupdate", () => {
 
 function togglePlaying() {
   if (player.paused) {
-    player.play();
+    player.play().catch(() => {});
   } else {
     player.pause();
   }
@@ -2088,7 +2087,7 @@ function drawScrubMarks() {
     tick.title = `Your mark, ${formatTime(startMs)}`;
     tick.addEventListener("click", () => {
       player.currentTime = startMs / 1000;
-      player.play();
+      player.play().catch(() => {});
     });
     scrubMarks.append(tick);
   }
@@ -2176,6 +2175,10 @@ document.addEventListener("keydown", (event) => {
 async function openLecture(path: string, jumpToLine?: number) {
   try {
     const transcript = await invoke<Transcript>("open_lecture", { path });
+    // a class kept smaller (Settings) plays from its .m4a. asking also tells the app it's
+    // open, so it isn't made smaller while you listen
+    const sound = await invoke<string>("sound_file", { path }).catch(() => path);
+    soundFiles.set(path, sound);
     // opening a lecture from the sidebar closes the model screen (unless there's no model yet)
     if (!setup.hidden && modelStatus?.current) hideSetup();
     statusText.textContent = "";
@@ -2267,6 +2270,24 @@ async function refreshLectureList() {
 
 // undefined until we've asked once, then whether this is Lecture Pro
 let proNames: boolean | undefined;
+
+// while you type, Pro's model waits a moment. it shares the mac's graphics chip with this
+// window, so letters showed up a second late while it was getting lectures ready (Dec 17).
+// starting on focus means it's usually out of the way before the first key
+let lastHold = 0;
+function holdForTyping(event: Event) {
+  if (!proNames) return;
+  const target = event.target;
+  if (!(target instanceof Element) || !target.closest("textarea, input, [contenteditable='true'], math-field")) return;
+  // a checkbox or a slider isn't typing
+  if (target instanceof HTMLInputElement && !["text", "search", "email", "url", "number"].includes(target.type)) return;
+  const now = Date.now();
+  if (now - lastHold < 500) return;
+  lastHold = now;
+  invoke("plugin:lecture-pro|hold_for_typing").catch(() => {});
+}
+document.addEventListener("keydown", holdForTyping, true);
+document.addEventListener("focusin", holdForTyping, true);
 // path → suggested name, only the ones worth showing
 let nameSuggestions: Record<string, string> = {};
 // path → what it's doing with that lecture: how far it's read, or why it's waiting
@@ -2335,6 +2356,8 @@ const waitingFor: Record<string, string> = {
   paused: "Paused while Lecture records or transcribes, picks up by itself after",
   // the helper takes a short break when the Mac warms up, then carries on by itself
   cooling: "Cooling down for a moment, your Mac is warm",
+  // every answer is checked before the cards or questions are saved
+  checking: "Checking every answer so nothing wrong gets studied",
 };
 
 // lectures too long for the model to read whole: their notes and flashcards only cover the
@@ -3470,7 +3493,7 @@ function playSlideFrom(ms: number) {
   player.currentTime = ms / 1000;
   slidesFollow = true;
   updateFollowButton();
-  player.play();
+  player.play().catch(() => {});
 }
 
 // under the slide: when it went up, and the lines said while it was up
@@ -3605,11 +3628,134 @@ async function flagNotes(path: string, style: NoteStyle, notes: string) {
   missing.forEach((numbers, index) => {
     if (numbers.length === 0) return;
     const warning = numberWarning(numbers);
-    // rewriting just that point from what was said comes in 1.0
-    warning.append(" ", makeButton("Fix this", "fix-this", notReadyYet));
+    // Fix this needs the time, it reads the part of class around it
+    const { text, at } = points[index];
+    if (at !== null) warning.append(" ", fixSlot(path, style, text, at));
     items[index]?.append(warning);
   });
 }
+
+// --- Fix this on a ⚠ (Pro): that one point, written again from the part of class around its
+// time. Pro keeps the new version only if every number in it was said there ---
+
+type FixState = { id: number | null; words: string };
+// "path|style|point" → how it's going
+const fixing = new Map<string, FixState>();
+// an answer that came before the window knew which fix it was for (it's quick when nothing's
+// in line). it's used as soon as the number comes back
+const fixAnswers = new Map<number, () => void>();
+
+function fixKey(path: string, style: NoteStyle, point: string) {
+  return `${path}|${style}|${point}`;
+}
+
+function fixSlot(path: string, style: NoteStyle, point: string, at: number) {
+  const slot = document.createElement("span");
+  slot.className = "fix-slot";
+  Object.assign(slot.dataset, { path, style, point, at: String(at) });
+  fillFixSlot(slot);
+  return slot;
+}
+
+// the button, or how the fix is going
+function fillFixSlot(slot: HTMLElement) {
+  const path = slot.dataset.path ?? "";
+  const style = (slot.dataset.style ?? "short") as NoteStyle;
+  const point = slot.dataset.point ?? "";
+  const state = fixing.get(fixKey(path, style, point));
+  if (!state) {
+    slot.replaceChildren(makeButton("Fix this", "fix-this", () => startFix(path, style, point, Number(slot.dataset.at))));
+    return;
+  }
+  const dot = document.createElement("span");
+  dot.className = "naming-dot";
+  dot.setAttribute("aria-hidden", "true");
+  slot.replaceChildren(dot, makeText("span", "fix-working", state.words));
+}
+
+// every Fix this on the open notes shows how it's going
+function showFixes() {
+  for (const slot of notesBody.querySelectorAll<HTMLElement>(".fix-slot")) fillFixSlot(slot);
+}
+
+function fixWaitingWords(why: string) {
+  return (waitingFor[why] ?? "Will fix it soon").replace("suggest a name", "fix it");
+}
+
+async function startFix(path: string, style: NoteStyle, point: string, at: number) {
+  const key = fixKey(path, style, point);
+  if (fixing.has(key) || !Number.isFinite(at)) return;
+  fixing.set(key, { id: null, words: "Fixing…" });
+  showFixes();
+  try {
+    const started = await invoke<{ id: number; when: string }>("plugin:lecture-pro|fix_note_point", { path, style, point, at });
+    const state = fixing.get(key);
+    if (state) {
+      state.id = started.id;
+      if (started.when !== "now") state.words = fixWaitingWords(started.when);
+    }
+    const early = fixAnswers.get(started.id);
+    fixAnswers.delete(started.id);
+    early?.();
+  } catch (error) {
+    fixing.delete(key);
+    showToast(String(error), 6000);
+  }
+  showFixes();
+}
+
+// the fix with this number, if the window is following it
+function fixFor(path: string, id: number) {
+  for (const [key, state] of fixing) {
+    if (state.id === id && key.startsWith(`${path}|`)) return { key, state };
+  }
+  return null;
+}
+
+// a finished fix, or one that came back before its number did
+function whenFixKnown(path: string, id: number, then: (key: string) => void) {
+  const found = fixFor(path, id);
+  if (found) then(found.key);
+  else fixAnswers.set(id, () => {
+    const late = fixFor(path, id);
+    if (late) then(late.key);
+  });
+}
+
+listen<[string, number, number]>("fix-progress", (event) => {
+  const [path, id] = event.payload;
+  const found = fixFor(path, id);
+  if (!found) return;
+  found.state.words = "Fixing…";
+  showFixes();
+});
+
+listen<[string, number, string]>("fix-waiting", (event) => {
+  const [path, id, why] = event.payload;
+  const found = fixFor(path, id);
+  if (!found) return;
+  found.state.words = fixWaitingWords(why);
+  showFixes();
+});
+
+listen<[string, number, string]>("fix-stopped", (event) => {
+  const [path, id, why] = event.payload;
+  whenFixKnown(path, id, (key) => {
+    fixing.delete(key);
+    showFixes();
+    if (why && path === currentPath) showToast(why, 7000);
+  });
+});
+
+listen<[string, number, NoteStyle]>("fix-ready", (event) => {
+  const [path, id] = event.payload;
+  whenFixKnown(path, id, (key) => {
+    fixing.delete(key);
+    if (path !== currentPath) return;
+    showToast("Fixed. That point now only says what was said in class", 5000);
+    loadLectureNotes(path);
+  });
+});
 
 // the notes as written: a first sentence, "- " points, maybe "Reminders:" with more points.
 // everything goes in as text, only the math is turned into markup (by temml, which escapes)
@@ -3683,7 +3829,7 @@ function noteText(line: string): Node[] {
       time.title = "Hear this part";
       time.addEventListener("click", () => {
         player.currentTime = Math.max(0, secs - JUMP_EARLY_SECS);
-        player.play();
+        player.play().catch(() => {});
         followAgain();
       });
       nodes.push(time);
@@ -3747,8 +3893,9 @@ listen<[string, NoteStyle, string]>("notes-stopped", (event) => {
 // made only when you ask (Make flashcards). one card at a time: click it (or Space) to flip,
 // arrows to go through the deck. the back has the time it was said, to hear it
 
-// mine: a card you made yourself from a line (Make card)
-type Card = { front: string; back: string; at: number | null; mine?: boolean };
+// mine: a card you made yourself from a line (Make card). check is the question's math for the
+// calculator, checked how its answer was checked (see the checked answers section)
+type Card = { front: string; back: string; at: number | null; mine?: boolean; check?: string | null; checked?: Checked | null };
 
 const lectureCards = document.querySelector<HTMLElement>("#lecture-cards")!;
 const cardsBody = document.querySelector<HTMLElement>("#cards-body")!;
@@ -3884,17 +4031,20 @@ function drawCards() {
     time.title = "Play this part of the lecture";
     time.addEventListener("click", () => {
       player.currentTime = Math.max(0, secs - JUMP_EARLY_SECS);
-      player.play();
+      player.play().catch(() => {});
       followAgain();
     });
     controls.append(time);
   }
 
+  // how the answer was checked, under the card once it's turned over (it gives the answer away)
+  const checkedLine = checkLine({ kind: "card", path, card });
   const turn = (back: boolean) => {
     showingBack = back;
     flashcard.classList.toggle("flipped", back);
     flashcard.setAttribute("aria-label", back ? `Answer: ${card.back}. Click to see the question` : `Question: ${card.front}. Click to see the answer`);
     if (time) time.hidden = !back;
+    checkedLine.hidden = !back;
     flip.textContent = back ? "Show question" : "Show answer";
   };
   turn(showingBack);
@@ -3904,9 +4054,11 @@ function drawCards() {
   stage.className = "flashcard-stage";
   stage.append(flashcard);
   if (tooLongLectures.has(path)) cardsBody.append(tooLongNote("flashcards"));
-  cardsBody.append(studyProgress(deck.length, cardNumber), stage, controls);
+  cardsBody.append(studyProgress(deck.length, cardNumber), stage, controls, checkedLine);
 
-  // the answer gets the ⚠ if a number on it wasn't said
+  // the answer gets the ⚠ if a number on it wasn't said. a checked one doesn't: the calculator
+  // or the checker already stood behind it, and a fixed one has numbers nobody said on purpose
+  if (verified(card.checked)) return;
   const checking = card;
   notSaid(path, [{ text: card.back, at: card.at }]).then(([numbers]) => {
     if (!numbers || numbers.length === 0 || deck?.[cardNumber] !== checking) return;
@@ -3914,7 +4066,317 @@ function drawCards() {
   });
 }
 
-// --- studying: Flip cards works, Match and Practice test are there to look at until 1.0 ---
+// --- checked answers (Lecture Pro) ---
+// every card and practice question is checked before you see it: the calculator works out the
+// math, and the model works the question out again on its own without seeing the key. a wrong
+// key is fixed, with a note that says what the class said. you can ask about any card or
+// question yourself, with Check this card or in ⌘K
+
+// asked: what the question said, when the question itself had a misheard word and was fixed
+type Checked = { how?: string; note?: string; was?: string; thought?: string; asked?: string; unsure?: boolean };
+// what the helper says back: a Checked, plus the fixed answer (and question), or wrong when it
+// found a mistake and nothing to put in its place
+type CheckVerdict = Checked & { answer?: string; question?: string; wrong?: boolean };
+type CheckTarget =
+  | { kind: "card"; path: string; card: Card }
+  | { kind: "question"; path: string; question: TestQuestion };
+type CheckState =
+  | { state: "checking"; when: string }
+  | { state: "waiting"; why: string }
+  | { state: "done"; verdict: CheckVerdict }
+  | { state: "failed"; why: string };
+
+// checked by something that could tell, so a number the professor didn't say isn't a ⚠
+function verified(checked: Checked | null | undefined) {
+  return Boolean(checked?.how) && !checked?.unsure && checked?.how !== "you";
+}
+
+const CHECKED_BY: Record<string, string> = {
+  calculator: "Checked: the calculator worked out the math",
+  checker: "Checked: worked out again on its own, same answer",
+  both: "Checked by the calculator and worked out again",
+  review: "Checked against what was said in class",
+};
+
+// the card or question as the checker gets it. a question's choices go in the order they were
+// written, since the test mixed them up
+function checkItem(target: CheckTarget) {
+  if (target.kind === "card") {
+    const card = target.card;
+    return { front: card.front, back: card.back, at: card.at, check: card.check ?? null };
+  }
+  const question = target.question;
+  return {
+    kind: question.kind,
+    question: question.question,
+    choices: question.choices,
+    answer: question.answer,
+    why: question.why,
+    at: question.at,
+    check: question.check ?? null,
+  };
+}
+
+function checkKey(target: CheckTarget) {
+  return target.kind === "card" ? `card|${target.path}|${target.card.front}` : `question|${target.path}|${target.question.question}`;
+}
+
+// id → who's waiting on it. a card being checked, by checkKey → its id, so a redraw still says
+// "Checking…". and what went wrong last time, by checkKey
+const pendingChecks = new Map<number, { target: CheckTarget; onUpdate: (state: CheckState) => void }>();
+const checkingNow = new Map<string, number>();
+const checkTrouble = new Map<string, string>();
+
+async function startCheck(target: CheckTarget, onUpdate: (state: CheckState) => void) {
+  const key = checkKey(target);
+  // asked again while it works on it: the same check, and this one hears about it too
+  const already = checkingNow.get(key);
+  if (already !== undefined) {
+    const pending = pendingChecks.get(already);
+    if (pending) {
+      const first = pending.onUpdate;
+      pending.onUpdate = (state) => {
+        first(state);
+        onUpdate(state);
+      };
+      onUpdate({ state: "checking", when: "now" });
+      return;
+    }
+  }
+  checkTrouble.delete(key);
+  try {
+    const started = await invoke<{ id: number; when: string } | null>("plugin:lecture-pro|check_answer", { path: target.path, item: checkItem(target) });
+    if (!started) throw new Error("Checking answers needs Lecture Pro to be up to date");
+    checkingNow.set(key, started.id);
+    pendingChecks.set(started.id, { target, onUpdate });
+    onUpdate({ state: "checking", when: started.when });
+  } catch (error) {
+    checkTrouble.set(key, String(error));
+    onUpdate({ state: "failed", why: String(error) });
+  }
+}
+
+function checkedFrom(verdict: CheckVerdict): Checked {
+  return { how: verdict.how, note: verdict.note, was: verdict.was, thought: verdict.thought, asked: verdict.asked, unsure: Boolean(verdict.unsure || verdict.wrong) };
+}
+
+// a verdict on what's on the screen right now: the deck, today's review, the test. Pro has
+// already saved it
+function applyVerdict(target: CheckTarget, verdict: CheckVerdict) {
+  const checked = checkedFrom(verdict);
+  const fixed = verdict.answer && !verdict.wrong ? verdict.answer : null;
+  const reworded = verdict.question && !verdict.wrong ? verdict.question : null;
+  if (target.kind === "card") {
+    const { front, back } = target.card;
+    const update = (card: { front: string; back: string; checked?: Checked | null }) => {
+      if (card.front !== front || card.back !== back) return;
+      if (fixed) card.back = fixed;
+      if (reworded) card.front = reworded;
+      card.checked = checked;
+    };
+    if (currentPath === target.path) deck?.forEach(update);
+    reviewRun?.cards.forEach((card) => card.path === target.path && update(card));
+  } else {
+    const { question, answer } = target.question;
+    testRun?.questions.forEach((asked, index) => {
+      if (asked.path !== target.path || asked.question !== question || asked.answer !== answer) return;
+      // a multiple choice fix has to be one of its choices
+      if (fixed && (asked.kind !== "choice" || asked.choices.includes(fixed))) {
+        if (asked.answer !== fixed) asked.why = checked.note ?? null;
+        asked.answer = fixed;
+        const yours = testRun!.answers[index];
+        if (yours.checked && yours.picked !== null && asked.kind !== "short") yours.right = yours.picked === asked.answer;
+      }
+      if (reworded && asked.kind !== "choice") asked.question = reworded;
+      asked.checked = checked;
+    });
+  }
+}
+
+function redrawChecked() {
+  if (page === "cards" && reviewing) drawReview();
+  else if (page === "cards" && studying) drawCards();
+  if (page === "tests" && testRun && !showingResults) drawTestRun();
+}
+
+listen<[string, number, CheckVerdict]>("check-answered", (event) => {
+  const [, id, verdict] = event.payload;
+  const pending = pendingChecks.get(id);
+  pendingChecks.delete(id);
+  if (!pending) return;
+  checkingNow.delete(checkKey(pending.target));
+  applyVerdict(pending.target, verdict);
+  pending.onUpdate({ state: "done", verdict });
+});
+
+listen<[string, number, string]>("check-stopped", (event) => {
+  const [, id, why] = event.payload;
+  const pending = pendingChecks.get(id);
+  pendingChecks.delete(id);
+  if (!pending) return;
+  const key = checkKey(pending.target);
+  checkingNow.delete(key);
+  // no reason means it was cancelled
+  const said = why || "The check was stopped";
+  checkTrouble.set(key, said);
+  pending.onUpdate({ state: "failed", why: said });
+});
+
+listen<[string, number, string]>("check-waiting", (event) => {
+  const [, id, why] = event.payload;
+  pendingChecks.get(id)?.onUpdate({ state: "waiting", why });
+});
+
+// a lecture's older cards were checked in the background: the deck updates where it is, on
+// the card you're on
+listen<string>("deck-checked", async (event) => {
+  if (!proNames) return;
+  const path = event.payload;
+  const needed = (currentPath === path && deck) || reviewRun?.cards.some((card) => card.path === path);
+  if (!needed) {
+    if (page === "cards" && !studying && !reviewing) drawDecks();
+    return;
+  }
+  let cards: Card[] | null = null;
+  try {
+    cards = await invoke<Card[] | null>("plugin:lecture-pro|lecture_flashcards", { path });
+  } catch {
+    return;
+  }
+  const fresh = new Map((cards ?? []).map((card) => [card.front, card]));
+  if (currentPath === path && deck) {
+    const showing = deck[cardNumber];
+    deck = cards && cards.length > 0 ? cards : null;
+    if (deck) {
+      const at = showing ? deck.findIndex((card) => card.front === showing.front) : -1;
+      cardNumber = at >= 0 ? at : Math.min(cardNumber, deck.length - 1);
+    }
+  }
+  reviewRun?.cards.forEach((card) => {
+    const now = card.path === path ? fresh.get(card.front) : undefined;
+    if (!now) return;
+    card.back = now.back;
+    card.checked = now.checked;
+  });
+  redrawChecked();
+});
+
+listen<string>("questions-checked", async (event) => {
+  const path = event.payload;
+  await loadPracticeReady([path]);
+  if (page === "tests" && !testRun) showTestReadiness();
+  redrawTestTab(path);
+});
+
+// a fix you think was wrong: the class's answer goes back
+async function keepClassAnswer(target: CheckTarget) {
+  const item = target.kind === "card" ? { front: target.card.front, back: target.card.back } : { question: target.question.question, answer: target.question.answer };
+  try {
+    await invoke("plugin:lecture-pro|keep_class_answer", { path: target.path, item });
+  } catch (error) {
+    showToast(String(error), 5000);
+    return false;
+  }
+  const kept: Checked = { how: "you", note: "You kept the class's answer." };
+  if (target.kind === "card") {
+    const { front, back } = target.card;
+    const was = target.card.checked?.was;
+    const restore = (card: { front: string; back: string; checked?: Checked | null }) => {
+      if (card.front !== front || card.back !== back || !was) return;
+      card.back = was;
+      card.checked = kept;
+    };
+    if (currentPath === target.path) deck?.forEach(restore);
+    reviewRun?.cards.forEach((card) => card.path === target.path && restore(card));
+  } else {
+    const asked = target.question;
+    const was = asked.checked?.was;
+    testRun?.questions.forEach((question, index) => {
+      if (question.path !== target.path || question.question !== asked.question || question.answer !== asked.answer || !was) return;
+      question.answer = was;
+      question.why = null;
+      question.checked = kept;
+      const yours = testRun!.answers[index];
+      if (yours.checked && yours.picked !== null && question.kind !== "short") yours.right = yours.picked === question.answer;
+    });
+  }
+  redrawChecked();
+  return true;
+}
+
+// under a card's answer, or a question once it's answered: how it was checked, and a button to
+// check it again yourself. a fixed one says what the class said, with a way to keep that instead
+function checkLine(target: CheckTarget) {
+  const line = document.createElement("div");
+  line.className = "check-line";
+  const checked = target.kind === "card" ? target.card.checked : target.question.checked;
+  const key = checkKey(target);
+  if ((checked?.was || checked?.asked) && checked.how !== "you") {
+    const fixed = document.createElement("div");
+    fixed.className = "check-fixed";
+    const said = document.createElement("span");
+    said.append(makeText("strong", "", "Corrected. "));
+    if (checked.was) said.append("The class said ", ...cardText(checked.was));
+    // the question had a misheard word, like "second x" for "sec x"
+    if (checked.asked) said.append(checked.was ? ". The question said " : "The question said ", ...cardText(checked.asked));
+    fixed.append(said);
+    if (checked.note) fixed.append(noteSpan(checked.note));
+    if (checked.was) fixed.append(makeButton("Keep the class's answer", "check-keep", () => keepClassAnswer(target)));
+    line.append(fixed);
+  } else if (checked?.unsure) {
+    const unsure = document.createElement("div");
+    unsure.className = "check-unsure";
+    unsure.append(makeText("strong", "", "⚠ Couldn't double-check this one. "));
+    if (checked.note) unsure.append(noteSpan(checked.note));
+    if (checked.thought) {
+      const thought = document.createElement("span");
+      thought.className = "check-why";
+      thought.append("The checker got ", ...cardText(checked.thought));
+      unsure.append(thought);
+    }
+    line.append(unsure);
+  } else if (checked?.how && CHECKED_BY[checked.how]) {
+    const ok = makeText("span", "check-ok", `✓ ${CHECKED_BY[checked.how]}`);
+    if (checked.note) ok.title = checked.note;
+    line.append(ok);
+  }
+  const busy = checkingNow.has(key);
+  const label = target.kind === "card" ? "Check this card" : "Check this question";
+  const again = makeButton(busy ? "Checking…" : label, "check-button", () => {
+    startCheck(target, (state) => {
+      if (state.state !== "checking") redrawChecked();
+      else again.textContent = "Checking…";
+      if (state.state === "done") showToast(verdictSummary(state.verdict), 4000);
+    });
+    again.disabled = true;
+    again.textContent = "Checking…";
+  });
+  again.disabled = busy;
+  again.title = "Works it out again on its own and compares with the answer";
+  line.append(again);
+  const trouble = checkTrouble.get(key);
+  if (trouble && !busy) line.append(makeText("span", "check-trouble", trouble));
+  return line;
+}
+
+// a checker's note, with its math drawn
+function noteSpan(note: string) {
+  const span = document.createElement("span");
+  span.className = "check-why";
+  span.append(...noteText(note));
+  return span;
+}
+
+// a line on how a check came out, for a toast and ⌘K
+function verdictSummary(verdict: CheckVerdict) {
+  if (verdict.wrong) return "This one looks wrong, and the checker couldn't find the right answer.";
+  if (verdict.answer && !verdict.was && verdict.question) return "The question had a misheard word, so it's been fixed.";
+  if (verdict.answer) return "The class's answer was wrong, so it's been corrected.";
+  if (verdict.unsure) return "The checker couldn't settle this one either way.";
+  return "Checked: the answer is right.";
+}
+
+// --- studying: Flip cards, Match, and a quick Practice test from this lecture ---
 
 type StudyMode = "flip" | "match" | "test";
 let studyMode: StudyMode = "flip";
@@ -4370,22 +4832,127 @@ function pickMatchTile(tile: MatchTile) {
   drawCards();
 }
 
-// Practice test: its own screens come with the rest of the practice tests
+// Practice test: a quick test from this lecture, right here. Practice tests has the rest
+// (which kinds, how long, more lectures at once)
+const QUICK_TEST = 10;
+
 function drawTestTab() {
-  const state = document.createElement("div");
-  state.className = "soon-panel";
-  state.append(
-    makeText("h3", "soon-title", "Practice test"),
-    makeText("p", "soon-words", "Questions from this deck, a score at the end, and the parts to go back over. Coming in 1.0."),
-    makeButton("Set up a practice test", "study-button primary", () => openTests("one", currentPath)),
-  );
-  cardsBody.append(state);
+  const path = currentPath;
+  const panel = document.createElement("div");
+  panel.className = "test-tab";
+  const words = makeText("p", "test-tab-words", "");
+  const buttons = document.createElement("div");
+  buttons.className = "test-tab-buttons";
+  const choose = () => makeButton("Choose kinds and length", "study-button", () => openTests("one", path));
+  panel.append(makeText("h3", "test-tab-title", "Practice test"), words, buttons);
+  cardsBody.append(panel);
+
+  if (!proNames) {
+    words.textContent = "Practice tests come with Lecture Pro.";
+    buttons.append(makeButton("See what Pro adds", "study-button primary", () => openPro()));
+    return;
+  }
+  // a test you're partway through comes first, so it isn't thrown away by accident
+  if (testUnfinished()) {
+    const run = testRun!;
+    const done = run.answers.filter((answer) => answer.checked || answer.skipped).length;
+    words.textContent = `You're partway through “${run.title}”, ${done} of ${run.questions.length} done.`;
+    buttons.append(
+      makeButton("Back to your test", "study-button primary", () => setPage("tests")),
+      makeButton("Start one from this lecture instead", "study-button", () => startQuickTest(path)),
+    );
+    return;
+  }
+  const making = practiceMaking.get(path);
+  if (making !== undefined) {
+    const dot = document.createElement("span");
+    dot.className = "naming-dot";
+    dot.setAttribute("aria-hidden", "true");
+    const why = typeof making === "string" ? waitingFor[making] : undefined;
+    words.replaceChildren(
+      dot,
+      why
+        ? why.replace("suggest a name", "get questions ready")
+        : typeof making === "number" && making > 0
+          ? `Getting questions ready… ${Math.round(making * 100)}%`
+          : "Getting questions ready… about a minute. You can keep studying.",
+    );
+    return;
+  }
+  if (!practiceReady.has(path)) {
+    words.textContent = "Checking for questions…";
+    loadPracticeReady([path]).then(() => {
+      if (page !== "cards" || studyMode !== "test" || currentPath !== path) return;
+      if (practiceReady.has(path)) {
+        drawCards();
+      } else if (words.isConnected) {
+        words.textContent = "Couldn't check this lecture for questions.";
+        buttons.append(choose());
+      }
+    });
+    return;
+  }
+  const count = practiceReady.get(path);
+  if (count == null) {
+    const trouble = practiceTrouble.get(path);
+    words.textContent = trouble
+      ? `Couldn't make questions last time. ${trouble}`
+      : "No questions for this lecture yet. Getting them ready takes about a minute on your Mac.";
+    buttons.append(
+      makeButton(trouble ? "Try again" : "Get questions ready", "study-button primary", () => {
+        const preparing = prepareTests([path]);
+        // "getting ready" shows right away, not when Pro answers
+        drawCards();
+        preparing.then(() => redrawTestTab(path));
+      }),
+    );
+    return;
+  }
+  if (count === 0) {
+    words.textContent = "Nothing in this lecture made a good question. Flip cards still works.";
+    return;
+  }
+  const size = Math.min(QUICK_TEST, count);
+  words.textContent =
+    count <= QUICK_TEST
+      ? `${countOf(count, "question")} from this lecture, one at a time, then a score and the parts to go back over.`
+      : `${count} questions ready. A quick test asks ${QUICK_TEST} of them, one at a time, then shows the parts to go back over.`;
+  buttons.append(makeButton(`Start ${size === 8 ? "an" : "a"} ${size}-question test`, "study-button primary", () => startQuickTest(path)), choose());
+}
+
+// a test was started and still has questions left
+function testUnfinished() {
+  return Boolean(testRun && !showingResults && testRun.answers.some((answer) => !answer.checked && !answer.skipped));
+}
+
+async function startQuickTest(path: string) {
+  const count = practiceReady.get(path) ?? 0;
+  if (count <= 0) return;
+  const lecture = allLectures.find((other) => other.path === path);
+  try {
+    const started = await beginTest([path], Math.min(QUICK_TEST, count), TEST_KINDS, [], lecture ? lectureName(lecture) : "This lecture", []);
+    if (!started) {
+      showToast("This lecture's questions couldn't be read. Try Practice tests.", 5000);
+      return;
+    }
+    // the page remembers which lecture, for Try again and the setup afterwards
+    testCover = "one";
+    testLecture = path;
+    testCourse = courseFolderOf(path);
+    setPage("tests");
+  } catch (error) {
+    showToast(String(error), 5000);
+  }
 }
 
 // the Flashcards tab next to a lecture: how many, Study them, and a quick look at each card.
 // click a question to see its answer
+// the card you opened last in a lecture's Flashcards tab, for ⌘K's "check this card"
+let railCardOpen: Card | null = null;
+
 function drawRailCards() {
   cardsTabCount.textContent = deck ? String(deck.length) : "";
+  railCardOpen = null;
   if (view !== "cards" || !currentPath) return;
   const path = currentPath;
   const making = cardsMaking.get(path);
@@ -4447,6 +5014,8 @@ function drawRailCards() {
     question.addEventListener("click", () => {
       back.hidden = !back.hidden;
       question.setAttribute("aria-expanded", String(!back.hidden));
+      // ⌘K's "check this card" means the one you just opened
+      railCardOpen = back.hidden ? null : card;
     });
     item.append(question);
     if (card.mine) {
@@ -4491,6 +5060,14 @@ let studying = false;
 let decksDrawn = 0;
 
 async function drawDecks() {
+  reviewSection.hidden = !reviewing;
+  if (reviewing) {
+    deckList.hidden = true;
+    lectureCards.hidden = true;
+    // a deck being made in the background doesn't redraw the card you're on
+    if (!reviewBody.hasChildNodes()) drawReview();
+    return;
+  }
   deckList.hidden = studying;
   lectureCards.hidden = !studying;
   if (studying) {
@@ -4504,129 +5081,257 @@ async function drawDecks() {
     return;
   }
 
-  const counts = await Promise.all(
-    allLectures.map((lecture) =>
-      invoke<Card[] | null>("plugin:lecture-pro|lecture_flashcards", { path: lecture.path })
-        .then((cards) => cards?.length ?? 0)
-        .catch(() => 0),
-    ),
-  );
-  if (drawing !== decksDrawn || studying) return;
-
-  // course (or top folder) → the decks right in it ("") first, then each folder's in sidebar
-  // order, so 6.1 and 6.2 don't end up shuffled together. the ones right in it go first, since
-  // after the folders they'd look like part of the last one
-  type DeckGroup = { name: string; folders: Map<string, { name: string; decks: HTMLElement[] }> };
-  const groups = new Map<string, DeckGroup>();
-  for (const place of places.filter((place) => !place.path.includes("/"))) {
-    const folders = new Map<string, { name: string; decks: HTMLElement[] }>([["", { name: "", decks: [] }]]);
-    // a section shows as "Unit 6 › 6.1", so two units' 6.1s can't be mixed up
-    for (const inner of places.filter((other) => other.path.startsWith(`${place.path}/`))) {
-      folders.set(inner.path, { name: placeLabel(inner.path.slice(place.path.length + 1)), decks: [] });
-    }
-    groups.set(place.path, { name: place.name, folders });
+  // every deck's size in one call, by file name
+  let sizes: Record<string, number> = {};
+  try {
+    sizes = (await invoke<Record<string, number> | null>("plugin:lecture-pro|deck_counts")) ?? {};
+  } catch {
+    // shown as no decks yet, and tried again next time
   }
-  groups.set("", { name: "Not in a course", folders: new Map([["", { name: "", decks: [] }]]) });
+  if (drawing !== decksDrawn || studying || reviewing) return;
+  deckSizes = new Map(allLectures.map((lecture) => [lecture.path, sizes[fileOf(lecture.path)] ?? 0]));
+  drawDeckBoxes();
+}
 
+// --- the decks, organized for a big library: a box per section (newest first, like the practice
+// test picker), course by course. only the open boxes draw their decks, so hundreds of lectures
+// stay quick. which boxes are open is remembered ---
+
+type DeckBox = { key: string; title: string; decks: { lecture: LectureSummary; count: number }[]; newest: number };
+
+const deckBar = document.querySelector<HTMLElement>("#deck-bar")!;
+const deckFind = document.querySelector<HTMLInputElement>("#deck-find")!;
+const deckAll = document.querySelector<HTMLButtonElement>("#deck-all")!;
+// lecture path → its deck's size, from the last deck_counts
+let deckSizes = new Map<string, number>();
+let deckBoxCount = 0;
+
+function fileOf(path: string) {
+  return path.slice(path.lastIndexOf("/") + 1);
+}
+
+// "Unit 6 › 6.1" in its course, or the course itself for decks right in it
+function deckBoxTitle(folder: string | null) {
+  if (!folder) return "Not in a course";
+  const slash = folder.indexOf("/");
+  return slash < 0 ? "Not in a unit or section" : placeLabel(folder.slice(slash + 1));
+}
+
+function savedOpenDecks(): Set<string> | null {
+  try {
+    const saved = JSON.parse(localStorage.getItem("decksOpen") ?? "null");
+    return Array.isArray(saved) ? new Set(saved.filter((key) => typeof key === "string")) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveOpenDecks(keys: Set<string>) {
+  try {
+    localStorage.setItem("decksOpen", JSON.stringify([...keys]));
+  } catch {
+    // they just won't be remembered
+  }
+}
+
+function drawDeckBoxes() {
+  // course (or top folder) → its boxes
+  const courses = new Map<string, { name: string; boxes: Map<string, DeckBox> }>();
+  for (const place of places.filter((place) => !place.path.includes("/"))) courses.set(place.path, { name: place.name, boxes: new Map() });
+  courses.set("", { name: "Not in a course", boxes: new Map() });
   let cardTotal = 0;
   let deckTotal = 0;
   // older lectures (from before Pro, or before flashcards) don't have one yet
   const noDeck: LectureSummary[] = [];
-  allLectures.forEach((lecture, index) => {
-    const count = counts[index];
-    const making = cardsMaking.get(lecture.path);
+  for (const lecture of allLectures) {
+    const count = deckSizes.get(lecture.path) ?? 0;
     if (count === 0) {
       noDeck.push(lecture);
-      return;
+      continue;
     }
-    const top = lecture.folder?.split("/")[0] ?? "";
-    const group = groups.get(top) ?? groups.get("")!;
-    const folder = group.folders.get(lecture.folder?.includes("/") ? lecture.folder : "") ?? group.folders.get("")!;
-    folder.decks.push(buildDeck(lecture, count, making));
     cardTotal += count;
-    if (count > 0) deckTotal++;
-  });
+    deckTotal++;
+    const course = courses.get(lecture.folder?.split("/")[0] ?? "") ?? courses.get("")!;
+    const key = lecture.folder ?? "";
+    let box = course.boxes.get(key);
+    if (!box) {
+      box = { key, title: deckBoxTitle(lecture.folder), decks: [], newest: 0 };
+      course.boxes.set(key, box);
+    }
+    box.decks.push({ lecture, count });
+    box.newest = Math.max(box.newest, lecture.recorded_at);
+  }
+
+  // which are open: what you left open, or at first the newest box in each course
+  const finding = deckFind.value.trim().toLowerCase();
+  const matches = (lecture: LectureSummary) => !finding || lectureName(lecture).toLowerCase().includes(finding);
+  let open = savedOpenDecks();
+  if (!open) {
+    open = new Set();
+    for (const course of courses.values()) {
+      const newest = [...course.boxes.values()].sort((a, b) => b.newest - a.newest)[0];
+      if (newest) open.add(newest.key);
+    }
+  }
 
   deckGroups.replaceChildren();
   const courseNames: [string, string][] = [];
-  for (const [key, group] of groups) {
-    const filled = [...group.folders.values()].filter((folder) => folder.decks.length > 0);
-    if (filled.length === 0) continue;
-    courseNames.push([key, group.name]);
+  let shownBoxes = 0;
+  let found = 0;
+  for (const [courseKey, course] of courses) {
+    const boxes = [...course.boxes.values()].sort((a, b) => b.newest - a.newest);
+    if (boxes.length === 0) continue;
+    courseNames.push([courseKey, course.name]);
     const section = document.createElement("section");
     section.className = "deck-group";
-    section.dataset.course = key;
-    const heading = document.createElement("h2");
-    heading.className = "deck-group-name";
-    heading.textContent = group.name;
-    section.append(heading);
-    for (const folder of filled) {
-      // a folder's name over its decks. the ones right in the course need none
-      if (folder.name) {
-        const name = document.createElement("h3");
-        name.className = "deck-folder-name";
-        name.textContent = folder.name;
-        section.append(name);
-      }
-      const grid = document.createElement("div");
-      grid.className = "deck-grid";
-      grid.append(...folder.decks);
-      section.append(grid);
+    section.dataset.course = courseKey;
+    section.append(makeText("h2", "deck-group-name", course.name));
+    for (const box of boxes) {
+      const decks = box.decks.filter(({ lecture }) => matches(lecture)).sort((a, b) => b.lecture.recorded_at - a.lecture.recorded_at);
+      if (decks.length === 0) continue;
+      found += decks.length;
+      shownBoxes++;
+      const cards = decks.reduce((sum, deck) => sum + deck.count, 0);
+      const detail = `${countOf(decks.length, "deck")} · ${countOf(cards, "card")} · newest ${shortDate(decks[0].lecture)}`;
+      // finding a deck opens every box with one in it
+      section.append(
+        deckBoxElement(box.key, box.title, detail, String(decks.length), Boolean(finding) || open.has(box.key), () => {
+          const grid = document.createElement("div");
+          grid.className = "deck-grid";
+          grid.append(...decks.map(({ lecture, count }) => buildDeck(lecture, count, cardsMaking.get(lecture.path))));
+          return grid;
+        }),
+      );
     }
-    deckGroups.append(section);
+    if (section.children.length > 1) deckGroups.append(section);
   }
 
-  if (noDeck.length > 0) {
+  const waiting = noDeck.filter(matches);
+  if (waiting.length > 0) {
     const section = document.createElement("section");
     section.className = "deck-group";
     // made from every course, so it's under All only
     section.dataset.course = "*";
-    const heading = document.createElement("h2");
-    heading.className = "deck-group-name";
-    heading.textContent = "No flashcards yet";
-    const list = document.createElement("ul");
-    list.className = "no-deck-list";
-    for (const lecture of noDeck) {
-      const item = document.createElement("li");
-      item.className = "no-deck";
-      const words = document.createElement("span");
-      words.className = "no-deck-words";
-      const name = document.createElement("span");
-      name.className = "deck-name";
-      name.textContent = lectureName(lecture);
-      const when = document.createElement("span");
-      when.className = "deck-details";
-      const making = cardsMaking.get(lecture.path);
-      words.append(name, when);
-      if (making !== undefined) {
-        when.classList.add("making");
-        when.textContent = typeof making === "number" && making > 0 ? `Making flashcards… ${Math.round(making * 100)}%` : "Making flashcards…";
-        item.append(words, cancelButton(() => cancelJob("cards", lecture.path)));
-      } else {
-        when.textContent = cardsTrouble.get(lecture.path) ?? shortDate(lecture);
-        const make = document.createElement("button");
-        make.type = "button";
-        make.className = "export-button";
-        make.textContent = "Make flashcards";
-        make.addEventListener("click", async () => {
-          make.disabled = true;
-          await askForFlashcards(lecture.path);
-          drawDecks();
-        });
-        item.append(words, make);
-      }
-      list.append(item);
-    }
-    section.append(heading, list);
+    const making = waiting.filter((lecture) => cardsMaking.has(lecture.path)).length;
+    const detail = making > 0 ? `${making} being made now` : "Make a deck from any of them";
+    // the ones being made show up front, so it's open while that's going on
+    section.append(deckBoxElement("*no-deck", "No flashcards yet", detail, String(waiting.length), Boolean(finding) || making > 0 || open.has("*no-deck"), () => noDeckList(waiting)));
     deckGroups.append(section);
+    shownBoxes++;
   }
 
+  if (finding && found === 0 && waiting.length === 0) deckGroups.append(makeText("p", "deck-none", `No deck's lecture is called anything like “${deckFind.value.trim()}”.`));
+  deckBar.hidden = deckTotal + noDeck.length < 8;
+  const anyClosed = [...deckGroups.querySelectorAll(".topic-group-head")].some((head) => head.getAttribute("aria-expanded") === "false");
+  deckAll.textContent = anyClosed ? "Open all" : "Close all";
+  deckAll.hidden = Boolean(finding) || shownBoxes < 2;
   drawDeckFilter(courseNames);
   reviewBanner.hidden = deckTotal === 0;
+  if (deckTotal > 0) drawReviewBanner();
   decksSummary.textContent =
     deckTotal === 0
       ? "Lecture makes a deck from each lecture a few minutes after it's transcribed. They'll show up here."
       : `${cardTotal} ${cardTotal === 1 ? "card" : "cards"} in ${deckTotal} ${deckTotal === 1 ? "deck" : "decks"}, made from your lectures.`;
+}
+
+// a box that opens and closes, the same look as Focus topics. what's inside is only made when
+// it's open
+function deckBoxElement(key: string, title: string, detail: string, count: string, open: boolean, body: () => HTMLElement) {
+  const box = document.createElement("section");
+  box.className = "topic-group deck-box";
+  box.classList.toggle("open", open);
+  const bodyId = `deck-box-${++deckBoxCount}`;
+  const head = document.createElement("button");
+  head.type = "button";
+  head.className = "topic-group-head";
+  head.dataset.group = key;
+  head.setAttribute("aria-expanded", String(open));
+  head.setAttribute("aria-controls", bodyId);
+  const words = document.createElement("span");
+  words.className = "topic-group-words";
+  words.append(makeText("span", "topic-group-title", title), makeText("span", "topic-group-detail", detail));
+  head.append(makeText("span", "topic-group-arrow", ""), words, makeText("span", "topic-group-count", count));
+  head.addEventListener("click", () => {
+    // while finding, boxes open and close just for now
+    if (!deckFind.value.trim()) {
+      const keys = savedOpenDecks() ?? new Set(openDeckBoxes());
+      if (open) keys.delete(key);
+      else keys.add(key);
+      saveOpenDecks(keys);
+    }
+    // keep this box where it is on screen while the others redraw
+    const top = head.getBoundingClientRect().top;
+    if (deckFind.value.trim()) {
+      box.classList.toggle("open", !open);
+      head.setAttribute("aria-expanded", String(!open));
+      if (open) box.querySelector(".topic-group-body")?.remove();
+      else box.append(boxBody());
+      open = !open;
+      return;
+    }
+    drawDeckBoxes();
+    const again = [...deckGroups.querySelectorAll<HTMLElement>(".topic-group-head")].find((other) => other.dataset.group === key);
+    if (again) {
+      const app = again.closest<HTMLElement>(".app");
+      if (app) app.scrollTop += again.getBoundingClientRect().top - top;
+      again.focus({ preventScroll: true });
+    }
+  });
+  const boxBody = () => {
+    const inside = document.createElement("div");
+    inside.className = "topic-group-body";
+    inside.id = bodyId;
+    inside.append(body());
+    return inside;
+  };
+  box.append(head);
+  if (open) box.append(boxBody());
+  return box;
+}
+
+function openDeckBoxes() {
+  return [...deckGroups.querySelectorAll<HTMLElement>(".topic-group-head[aria-expanded='true']")].map((head) => head.dataset.group ?? "");
+}
+
+deckAll.addEventListener("click", () => {
+  const keys = [...deckGroups.querySelectorAll<HTMLElement>(".topic-group-head")].map((head) => head.dataset.group ?? "");
+  saveOpenDecks(new Set(deckAll.textContent === "Open all" ? keys : []));
+  drawDeckBoxes();
+});
+
+deckFind.addEventListener("input", () => drawDeckBoxes());
+
+// the lectures without a deck, each with Make flashcards (or how it's going)
+function noDeckList(lectures: LectureSummary[]) {
+  const list = document.createElement("ul");
+  list.className = "no-deck-list";
+  // the ones being made first, then newest
+  const sorted = [...lectures].sort((a, b) => Number(cardsMaking.has(b.path)) - Number(cardsMaking.has(a.path)) || b.recorded_at - a.recorded_at);
+  for (const lecture of sorted) {
+    const item = document.createElement("li");
+    item.className = "no-deck";
+    const words = document.createElement("span");
+    words.className = "no-deck-words";
+    const when = document.createElement("span");
+    when.className = "deck-details";
+    const making = cardsMaking.get(lecture.path);
+    words.append(makeText("span", "deck-name", lectureName(lecture)), when);
+    if (making !== undefined) {
+      when.classList.add("making");
+      when.textContent = typeof making === "number" && making > 0 ? `Making flashcards… ${Math.round(making * 100)}%` : "Making flashcards…";
+      item.append(words, cancelButton(() => cancelJob("cards", lecture.path)));
+    } else {
+      when.textContent = cardsTrouble.get(lecture.path) ?? shortDate(lecture);
+      const make = makeButton("Make flashcards", "export-button", async () => {
+        make.disabled = true;
+        await askForFlashcards(lecture.path);
+        drawDecks();
+      });
+      item.append(words, make);
+    }
+    list.append(item);
+  }
+  return list;
 }
 
 // a deck looks like a little stack of cards: two edges peeking out over the top one
@@ -4658,8 +5363,7 @@ const deckFilter = document.querySelector<HTMLElement>("#deck-filter")!;
 const reviewBanner = document.querySelector<HTMLButtonElement>("#review-banner")!;
 let deckCourse = "";
 
-// spaced review is planned for 1.1
-reviewBanner.addEventListener("click", notReadyUntil("in 1.1"));
+reviewBanner.addEventListener("click", () => startReview());
 
 function drawDeckFilter(courses: [string, string][]) {
   // the course you picked may not have any decks anymore
@@ -4669,6 +5373,8 @@ function drawDeckFilter(courses: [string, string][]) {
     const button = makeButton(label, "deck-chip", () => {
       deckCourse = key;
       drawDeckFilter(courses);
+      // Review follows the course you picked
+      drawReviewBanner();
     });
     button.setAttribute("aria-pressed", String(deckCourse === key));
     return button;
@@ -4681,6 +5387,8 @@ function drawDeckFilter(courses: [string, string][]) {
 
 async function studyDeck(lecture: LectureSummary) {
   studying = true;
+  reviewing = false;
+  reviewSection.hidden = true;
   studyMode = "flip";
   matchGame = null;
   stopMatchClock();
@@ -4700,9 +5408,273 @@ studyBack.addEventListener("click", () => {
   drawDecks();
 });
 
+// --- Review (Pro): today's cards from every deck (or the course picked above them). right
+// ones come back later each time, missed ones the next day and once more at the end of this
+// round, and up to 20 new cards join a day. Pro keeps the schedule (review.rs) ---
+
+type ReviewCard = { path: string; front: string; back: string; at: number | null; mine: boolean; new: boolean; missed: boolean; checked?: Checked | null };
+type ReviewSet = { cards: ReviewCard[]; due: number; new: number; next: number | null };
+type ReviewRun = {
+  cards: ReviewCard[];
+  at: number;
+  showingBack: boolean;
+  right: number;
+  missed: number;
+  // missed this round: they come back once more at the end, and count once
+  again: Set<string>;
+  title: string;
+  // waiting on Pro to save a grade
+  grading: boolean;
+};
+
+const reviewSection = document.querySelector<HTMLElement>("#review")!;
+const reviewBody = document.querySelector<HTMLElement>("#review-body")!;
+const reviewPosition = document.querySelector<HTMLElement>("#review-position")!;
+const reviewTitle = document.querySelector<HTMLElement>("#review-title")!;
+let reviewing = false;
+let reviewRun: ReviewRun | null = null;
+let reviewBanners = 0;
+
+// your day, in your time zone, as seconds since 1970. a day isn't always 24 hours (the clocks
+// change twice a year), so the end is the next midnight
+function reviewDay() {
+  const start = new Date();
+  start.setHours(0, 0, 0, 0);
+  const end = new Date(start);
+  end.setDate(end.getDate() + 1);
+  return { today: Math.floor(start.getTime() / 1000), until: Math.floor(end.getTime() / 1000) - 1 };
+}
+
+function loadReview(course: string) {
+  return invoke<ReviewSet>("plugin:lecture-pro|review_cards", { course: course || null, ...reviewDay() });
+}
+
+// "tomorrow", "in 3 days", or a date
+function comesBack(secs: number) {
+  const day = (date: Date) => new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+  const days = Math.round((day(new Date(secs * 1000)) - day(new Date())) / 86_400_000);
+  if (days <= 0) return "later today";
+  if (days === 1) return "tomorrow";
+  if (days < 7) return `in ${days} days`;
+  return `on ${new Date(secs * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" })}`;
+}
+
+// the banner's last answer, reused for a few seconds: opening and closing boxes redraws the
+// page, and each answer walks every deck in the library
+let reviewBannerCache: { course: string; at: number; set: ReviewSet | null } | null = null;
+
+async function drawReviewBanner() {
+  const drawing = ++reviewBanners;
+  let set: ReviewSet | null = null;
+  const cached = reviewBannerCache;
+  if (cached && cached.course === deckCourse && Date.now() - cached.at < 5000) {
+    set = cached.set;
+  } else {
+    try {
+      set = await loadReview(deckCourse);
+    } catch {
+      // no schedule to show, the banner stays out of the way
+    }
+    reviewBannerCache = { course: deckCourse, at: Date.now(), set };
+  }
+  if (drawing !== reviewBanners) return;
+  const title = reviewBanner.querySelector("strong")!;
+  const detail = reviewBanner.querySelector(".review-words span")!;
+  const go = reviewBanner.querySelector<HTMLElement>(".review-go")!;
+  if (!set) {
+    reviewBanner.hidden = true;
+    return;
+  }
+  const waiting = set.cards.length;
+  reviewBanner.disabled = waiting === 0;
+  go.hidden = waiting === 0;
+  if (waiting === 0) {
+    title.textContent = "All caught up";
+    detail.textContent = set.next ? `The next card comes back ${comesBack(set.next)}` : "Cards you miss come back sooner";
+    return;
+  }
+  title.textContent = set.due > 0 ? "Review what's due" : "Start reviewing";
+  const parts = [];
+  if (set.due > 0) parts.push(`${set.due} due today`);
+  if (set.new > 0) parts.push(`${set.new} new`);
+  detail.textContent = `${parts.join(" and ")}. Cards you miss come back sooner`;
+}
+
+async function startReview() {
+  if (!proNames) return;
+  let set: ReviewSet;
+  try {
+    set = await loadReview(deckCourse);
+  } catch (error) {
+    showToast(String(error), 5000);
+    return;
+  }
+  if (set.cards.length === 0) {
+    drawReviewBanner();
+    return;
+  }
+  const course = deckCourse ? places.find((place) => place.path === deckCourse)?.name : "";
+  reviewRun = { cards: set.cards, at: 0, showingBack: false, right: 0, missed: 0, again: new Set(), title: course ? `Review: ${course}` : "Review", grading: false };
+  reviewing = true;
+  studying = false;
+  reviewBody.replaceChildren();
+  drawDecks();
+  reviewBody.querySelector<HTMLElement>(".flashcard")?.focus();
+}
+
+function endReview() {
+  reviewBannerCache = null;
+  reviewing = false;
+  reviewRun = null;
+  reviewBody.replaceChildren();
+  reviewPosition.textContent = "";
+  drawDecks();
+}
+
+document.querySelector("#review-back")!.addEventListener("click", endReview);
+
+function drawReview() {
+  const run = reviewRun;
+  reviewBody.replaceChildren();
+  if (!run) return;
+  reviewTitle.textContent = run.title;
+  if (run.at >= run.cards.length) return drawReviewDone(run);
+  const card = run.cards[run.at];
+  reviewPosition.replaceChildren(makeText("strong", "", String(run.at + 1)), ` of ${run.cards.length}`);
+
+  const flashcard = document.createElement("button");
+  flashcard.type = "button";
+  flashcard.className = "flashcard";
+  const side = (which: "front" | "back") => {
+    const face = document.createElement("div");
+    face.className = `flashcard-face ${which}`;
+    let label = "Answer";
+    if (which === "front") label = card.missed ? "You missed this last time" : card.new ? "New card" : card.mine ? "Your card" : "Question";
+    const text = document.createElement("div");
+    text.className = "flashcard-text";
+    text.append(...cardText(which === "front" ? card.front : card.back));
+    face.append(makeText("span", "flashcard-side", label), text, makeText("span", "flashcard-hint", "Click or press Space to flip"));
+    return face;
+  };
+  flashcard.append(side("front"), side("back"));
+  const turn = (back: boolean) => {
+    run.showingBack = back;
+    flashcard.classList.toggle("flipped", back);
+    flashcard.setAttribute("aria-label", back ? `Answer: ${card.back}` : `Question: ${card.front}. Click to see the answer`);
+    drawReviewButtons(run, controls, hear);
+    checkedLine.hidden = !back;
+  };
+  flashcard.addEventListener("click", () => turn(!run.showingBack));
+
+  const stage = document.createElement("div");
+  stage.className = "flashcard-stage";
+  stage.append(flashcard);
+  const from = makeText("p", "review-from", `From ${lectureTitleOf(card.path)}`);
+  const controls = document.createElement("div");
+  controls.className = "flashcard-controls";
+  const hear = card.at !== null ? hearItButton({ path: card.path, at: card.at }) : null;
+  const checkedLine = checkLine({ kind: "card", path: card.path, card });
+  reviewBody.append(studyProgress(run.cards.length, run.at), stage, from, controls, checkedLine);
+  turn(run.showingBack);
+
+  // the answer gets the ⚠ if a number on it wasn't said (not a checked one, see drawCards)
+  if (verified(card.checked)) return;
+  notSaid(card.path, [{ text: card.back, at: card.at }]).then(([numbers]) => {
+    if (!numbers || numbers.length === 0 || reviewRun !== run || run.cards[run.at] !== card) return;
+    flashcard.querySelector(".flashcard-face.back .flashcard-text")?.append(numberWarning(numbers));
+  });
+}
+
+// before the answer: Show answer. after: Missed it or Got it, and the time to hear it
+function drawReviewButtons(run: ReviewRun, controls: HTMLElement, hear: HTMLButtonElement | null) {
+  if (!run.showingBack) {
+    controls.replaceChildren(makeButton("Show answer", "study-button primary", () => reviewBody.querySelector<HTMLElement>(".flashcard")?.click()));
+    return;
+  }
+  const missed = makeButton("Missed it", "study-button", () => gradeReview(false));
+  const got = makeButton("Got it", "study-button primary", () => gradeReview(true));
+  missed.title = "Press 1 or ←";
+  got.title = "Press 2 or →";
+  controls.replaceChildren(missed, got);
+  if (hear) controls.append(hear);
+}
+
+async function gradeReview(right: boolean) {
+  const run = reviewRun;
+  // a quick double press grades it once
+  if (!run || !run.showingBack || run.at >= run.cards.length || run.grading) return;
+  run.grading = true;
+  const card = run.cards[run.at];
+  const key = `${card.path}|${card.front}`;
+  // the second time round a missed card only says when it's back, it's already scheduled
+  if (!run.again.has(key)) {
+    if (right) run.right++;
+    else run.missed++;
+    try {
+      await invoke("plugin:lecture-pro|review_answer", { path: card.path, front: card.front, right });
+    } catch (error) {
+      showToast(String(error), 5000);
+    }
+    if (reviewRun !== run) return;
+    // missed: once more at the end of this round. a second miss doesn't add it again, it's
+    // back tomorrow anyway
+    if (!right) {
+      run.again.add(key);
+      run.cards.push({ ...card, missed: true, new: false });
+    }
+  }
+  run.grading = false;
+  run.at++;
+  run.showingBack = false;
+  drawReview();
+  reviewBody.querySelector<HTMLElement>(".flashcard")?.focus();
+}
+
+function drawReviewDone(run: ReviewRun) {
+  reviewPosition.textContent = "";
+  const done = document.createElement("div");
+  done.className = "test-tab review-done";
+  const counted = run.right + run.missed;
+  done.append(
+    makeText("h3", "test-tab-title", "Done for today"),
+    makeText(
+      "p",
+      "test-tab-words",
+      run.missed === 0
+        ? `You got all ${countOf(counted, "card")}. They come back later, a little further apart each time.`
+        : `You got ${run.right} of ${counted}. The ${run.missed === 1 ? "one" : run.missed} you missed ${run.missed === 1 ? "comes" : "come"} back tomorrow.`,
+    ),
+  );
+  const buttons = document.createElement("div");
+  buttons.className = "test-tab-buttons";
+  buttons.append(makeButton("Back to decks", "study-button primary", endReview));
+  done.append(buttons);
+  reviewBody.append(done);
+}
+
 // while you're studying: space flips, left and right go through the deck. it works wherever
 // you last clicked on the page, the ‹ › buttons included (space would press them again
 // otherwise). typing in a box and other buttons, like All decks, are left alone
+// reviewing: space flips, then 1 or ← for Missed it, 2 or → for Got it
+document.addEventListener("keydown", (event) => {
+  if (page !== "cards" || !reviewing || !reviewRun || event.metaKey || event.ctrlKey || event.altKey) return;
+  const target = event.target as HTMLElement;
+  if (target.closest("input, textarea, select, dialog")) return;
+  if (target.closest("button") && !reviewBody.contains(target)) return;
+  const flashcard = reviewBody.querySelector<HTMLButtonElement>(".flashcard");
+  if (!flashcard) return;
+  if (event.code === "Space") {
+    event.preventDefault();
+    if (!event.repeat) flashcard.click();
+  } else if (reviewRun.showingBack && !event.repeat && (event.key === "1" || event.key === "ArrowLeft")) {
+    event.preventDefault();
+    gradeReview(false);
+  } else if (reviewRun.showingBack && !event.repeat && (event.key === "2" || event.key === "ArrowRight")) {
+    event.preventDefault();
+    gradeReview(true);
+  }
+});
+
 document.addEventListener("keydown", (event) => {
   if (page !== "cards" || !studying || event.metaKey || event.ctrlKey || event.altKey) return;
   const flashcard = cardsBody.querySelector<HTMLButtonElement>(".flashcard");
@@ -4879,7 +5851,7 @@ markChip.addEventListener("click", () => {
   const nowMs = player.currentTime * 1000;
   const next = [...markStarts].sort((a, b) => a - b).find((start) => start > nowMs + 1000) ?? Math.min(...markStarts);
   player.currentTime = next / 1000;
-  player.play();
+  player.play().catch(() => {});
   followAgain();
 });
 
@@ -6661,6 +7633,7 @@ function showSetup(firstLaunch: boolean) {
   showVersion();
   showLanguageModel(firstLaunch);
   fullSpeedBox.checked = modelStatus?.full_speed ?? false;
+  if (!firstLaunch) showSmallerRecordings();
   showWhatsPro();
   showProCard();
   setupError.textContent = "";
@@ -6672,6 +7645,19 @@ const about = document.querySelector<HTMLDetailsElement>("#about")!;
 const aboutVersion = document.querySelector<HTMLElement>("#about-version")!;
 const aboutLicenses = document.querySelector<HTMLElement>("#about-licenses")!;
 aboutLicenses.textContent = notices;
+
+// the full list is about 700 KB, so it's only loaded (as its own file) the first time it's opened
+const everyLibrary = document.querySelector<HTMLDetailsElement>("#about-every-library")!;
+everyLibrary.addEventListener("toggle", async () => {
+  const text = document.querySelector<HTMLElement>("#about-every-library-text")!;
+  if (!everyLibrary.open || text.textContent) return;
+  text.textContent = "Loading…";
+  try {
+    text.textContent = (await import("./third-party-licenses.txt?raw")).default;
+  } catch {
+    text.textContent = "The list didn't load. It's in Lecture's source code too, as src/third-party-licenses.txt.";
+  }
+});
 
 async function showVersion() {
   let version = "";
@@ -6708,9 +7694,59 @@ function showProCard() {
   proLicenseButton.textContent = pro ? "License" : "Get Pro";
 }
 
-for (const id of ["#smaller-recordings", "#sample-lecture"]) {
-  document.querySelector(id)!.addEventListener("click", notReadyYet);
+document.querySelector("#sample-lecture")!.addEventListener("click", notReadyYet);
+
+// --- Smaller recordings: classes older than two weeks kept as AAC. the app does it in the
+// background, a class at a time, never during class or while a file transcribes ---
+
+type SmallerStatus = { on: boolean; can: boolean; smaller: number; waiting: number; saved_bytes: number };
+const smallerSwitch = document.querySelector<HTMLButtonElement>("#smaller-recordings")!;
+const smallerNote = document.querySelector<HTMLElement>("#smaller-note")!;
+let smallerShown = 0;
+
+function sizeWords(bytes: number) {
+  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)} GB`;
+  return `${Math.max(1, Math.round(bytes / 1e6))} MB`;
 }
+
+async function showSmallerRecordings() {
+  const showing = ++smallerShown;
+  let status: SmallerStatus;
+  try {
+    status = await invoke<SmallerStatus>("smaller_recordings_status");
+  } catch {
+    smallerNote.hidden = true;
+    return;
+  }
+  if (showing !== smallerShown) return;
+  smallerSwitch.setAttribute("aria-checked", String(status.on));
+  smallerSwitch.disabled = !status.can;
+  const parts: string[] = [];
+  if (!status.can) parts.push("Only on a Mac for now.");
+  if (status.smaller > 0) parts.push(`${status.smaller === 1 ? "1 class" : `${status.smaller} classes`} kept smaller, ${sizeWords(status.saved_bytes)} saved.`);
+  if (status.on && status.waiting > 0) parts.push(`${status.waiting === 1 ? "1 more is" : `${status.waiting} more are`} waiting, it does them when your Mac is free.`);
+  if (!status.on && status.smaller > 0) parts.push("Turning it off keeps new classes full size, the ones already smaller stay that way.");
+  smallerNote.textContent = parts.join(" ");
+  smallerNote.hidden = parts.length === 0;
+}
+
+smallerSwitch.addEventListener("click", async () => {
+  const on = smallerSwitch.getAttribute("aria-checked") !== "true";
+  smallerSwitch.setAttribute("aria-checked", String(on));
+  try {
+    await invoke("set_smaller_recordings", { on });
+  } catch (error) {
+    smallerSwitch.setAttribute("aria-checked", String(!on));
+    setupError.textContent = String(error);
+  }
+  showSmallerRecordings();
+});
+
+// one more class made smaller: the note in Settings counts it, and a lecture list showing
+// its length stays right
+listen<string>("recording-smaller", () => {
+  if (!setup.hidden) showSmallerRecordings();
+});
 proLicenseButton.addEventListener("click", () => openPro());
 
 function hideSetup() {
@@ -7432,10 +8468,66 @@ type TestQuestion = {
   why: string | null;
   at: number | null;
   first: boolean;
+  check?: string | null;
+  checked?: Checked | null;
 };
-// picked: the choice, "true"/"false", or null. right: null until checked, skipped stays null
-type TestAnswer = { picked: string | null; typed: string; checked: boolean; right: boolean | null; skipped: boolean };
+// picked: the choice, "true"/"false", or null. right: null until checked, skipped stays null.
+// a short answer is typed in words or in the math box (math, as LaTeX). both are kept, and the
+// one showing when you check is your answer
+type TestAnswer = {
+  picked: string | null;
+  typed: string;
+  math: string;
+  usingMath: boolean;
+  checked: boolean;
+  right: boolean | null;
+  skipped: boolean;
+  // a short answer the calculator could compare with the key: "same" marks it right by
+  // itself, "different" says so next to I got it (you still decide)
+  matched?: "same" | "different";
+  // right, but the + C is missing
+  noConstant?: boolean;
+};
+
+// the math box loads the first time a test needs it (mathpad.ts)
+let mathpad: typeof import("./mathpad") | null = null;
+let loadingMathpad: Promise<void> | null = null;
+// it couldn't load: answers go in words, the way they did before
+let mathpadBroken = false;
+function loadMathpad() {
+  loadingMathpad ??= import("./mathpad")
+    .then((loaded) => {
+      mathpad = loaded;
+    })
+    .catch(() => {
+      mathpadBroken = true;
+    });
+  return loadingMathpad;
+}
+
+// an answer that's math more than words, like $\frac{9}{2}$ or 2x + 1, starts in the math box
+function looksLikeMath(answer: string) {
+  const words = answer.replace(/\$[^$]*\$/g, " ").replace(/\(\d+:\d{2}\)/g, " ");
+  const realWords = words.split(/\s+/).filter((word) => /[a-z]{3,}/i.test(word));
+  if (/\$[^$]+\$/.test(answer)) return realWords.length <= 2;
+  return realWords.length === 0 && /\d/.test(words) && /^[\d\s.,+\-*/^()=<>a-z]+$/i.test(words.trim());
+}
+
+function freshAnswers(questions: TestQuestion[]): TestAnswer[] {
+  return questions.map((question) => ({
+    picked: null,
+    typed: "",
+    math: "",
+    usingMath: question.kind === "short" && looksLikeMath(question.answer),
+    checked: false,
+    right: null,
+    skipped: false,
+  }));
+}
 type TestRun = {
+  // picks which words say right and wrong, so they change from question to question (and
+  // test to test) but stay put when the screen redraws
+  wordsFrom: number;
   title: string;
   questions: TestQuestion[];
   answers: TestAnswer[];
@@ -7461,6 +8553,8 @@ const practiceReady = new Map<string, number | null>();
 const practiceMaking = new Map<string, number | string>();
 // path → why it couldn't make them
 const practiceTrouble = new Map<string, string>();
+// Find their topics on Focus topics: path → how far along, or why it's waiting
+const topicsMaking = new Map<string, number | string>();
 
 const testSetup = document.querySelector<HTMLElement>("#test-setup")!;
 const testRunBox = document.querySelector<HTMLElement>("#test-run")!;
@@ -7477,9 +8571,81 @@ const testNote = document.querySelector<HTMLElement>("#test-note")!;
 const TEST_NOTE = testNote.textContent ?? "";
 const TEST_KINDS: TestKind[] = ["choice", "short", "truefalse"];
 
+// the lectures to make a test from, in a box for each section like 7.4 (newest first), for one
+// course at a time. a course gets dozens of lectures over a semester, too many for one list
+// (Dec 17). what's ticked is kept here, not in the boxes, so closing one doesn't lose anything
+type LectureSection = { key: string; title: string; lectures: LectureSummary[] };
+
+// the course the lectures come from ("" for ones that aren't in a course), null to pick one
+let testCourse: string | null = null;
+const testPicked = new Set<string>();
+// the course and kind of test the picks were made for. a different one starts over
+let testPicksFor = "";
+let testShown: LectureSummary[] = [];
+let testSections: LectureSection[] = [];
+let testQuickPicks: { button: HTMLButtonElement; paths: () => string[] }[] = [];
+
+const testCourses = document.querySelector<HTMLElement>("#test-courses")!;
+const testQuick = document.querySelector<HTMLElement>("#test-quick")!;
+
+// the course folder a lecture is in, or "" if it isn't in one
+function courseFolderOf(path: string) {
+  const top = placeOfLecture(path)?.split("/")[0];
+  return top && places.some((place) => place.course && place.path === top) ? top : "";
+}
+
+async function examsIn(course: string): Promise<ExamGroup[]> {
+  if (!course) return [];
+  try {
+    return await invoke<ExamGroup[]>("course_exam_notes", {
+      folder: course,
+      today: todayString(),
+      minutesBehindUtc: new Date().getTimezoneOffset(),
+    });
+  } catch {
+    return [];
+  }
+}
+
+// "Unit 7 › 7.4", with the folders' own names, leaving out the first `skip` (the course)
+function folderTitle(place: string, skip: number) {
+  const folders = place.split("/");
+  const names: string[] = [];
+  for (let depth = skip + 1; depth <= folders.length; depth++) {
+    const path = folders.slice(0, depth).join("/");
+    names.push(places.find((other) => other.path === path)?.name ?? folders[depth - 1]);
+  }
+  return names.join(" › ");
+}
+
+// lectures newest first, in a box for each folder they're in, newest box first
+function lectureSections(lectures: LectureSummary[], course: string): LectureSection[] {
+  const sections = new Map<string, LectureSection>();
+  for (const lecture of lectures) {
+    const place = placeOfLecture(lecture.path) ?? "";
+    let section = sections.get(place);
+    if (!section) {
+      let title: string;
+      if (!place) title = "Not in a folder";
+      else if (place === course) title = "Not in a section";
+      else title = folderTitle(place, course ? 1 : 0);
+      section = { key: place, title, lectures: [] };
+      sections.set(place, section);
+    }
+    section.lectures.push(lecture);
+  }
+  return [...sections.values()];
+}
+
 function openTests(cover: TestCover, lecturePath?: string) {
   testCover = cover;
-  if (lecturePath) testLecture = lecturePath;
+  if (lecturePath) {
+    testLecture = lecturePath;
+    testCourse = courseFolderOf(lecturePath);
+  } else if (cover === "exam") {
+    // the course with the next exam
+    testCourse = null;
+  }
   // asking for a new test from somewhere else goes to the setup, not the old results
   showingResults = false;
   setPage("tests");
@@ -7498,20 +8664,24 @@ for (const button of testCountButtons) {
   });
 }
 
-function testLectureRow(lecture: LectureSummary, checked: boolean, flags: string, pick?: () => void) {
+function testLectureRow(lecture: LectureSummary, flags: string) {
+  const one = testCover === "one";
   const row = document.createElement("label");
   row.className = "test-lecture";
   row.dataset.path = lecture.path;
   const box = document.createElement("input");
-  box.type = pick ? "radio" : "checkbox";
-  box.name = pick ? "test-one" : "";
-  box.checked = checked;
-  if (pick) box.addEventListener("change", pick);
-  box.addEventListener("change", showTestReadiness);
+  box.type = one ? "radio" : "checkbox";
+  box.name = one ? "test-one" : "";
+  box.checked = one ? lecture.path === testLecture : testPicked.has(lecture.path);
+  box.addEventListener("change", () => {
+    if (one) testLecture = lecture.path;
+    else if (box.checked) testPicked.add(lecture.path);
+    else testPicked.delete(lecture.path);
+    showTestReadiness();
+  });
   const words = document.createElement("span");
   words.className = "test-lecture-words";
-  const where = lecture.folder ? `${placeLabel(lecture.folder)} · ${shortDate(lecture)}` : shortDate(lecture);
-  words.append(makeText("span", "test-lecture-name", lectureName(lecture)), makeText("span", "test-lecture-where", where));
+  words.append(makeText("span", "test-lecture-name", lectureName(lecture)), makeText("span", "test-lecture-where", shortDate(lecture)));
   row.append(box, words);
   if (flags) row.append(makeText("span", "test-lecture-flags", flags));
   row.append(makeText("span", "test-lecture-ready", ""));
@@ -7538,60 +8708,214 @@ async function drawTests(): Promise<void> {
   testTitle = "";
 
   if (newest.length === 0) {
+    testCourses.hidden = true;
+    testQuick.replaceChildren();
+    testShown = [];
+    testSections = [];
     testLecturesTitle.textContent = "Your lectures";
     testLectureList.replaceChildren(makeText("p", "test-empty", "Record a lecture first. Practice tests are made from what was said in class."));
     showTestReadiness();
     return;
   }
 
+  // the courses that have lectures, and "Not in a course" if some aren't in one
+  const courses = places.filter((place) => place.course && newest.some((lecture) => courseFolderOf(lecture.path) === place.path));
+  const choices = [...courses.map((course) => ({ path: course.path, name: course.name }))];
+  if (newest.some((lecture) => courseFolderOf(lecture.path) === "")) choices.push({ path: "", name: "Not in a course" });
+  if (testCourse === null || !choices.some((choice) => choice.path === testCourse)) {
+    const next = testCover === "exam" ? await findNextExam() : null;
+    if (drawing !== testsDrawn) return;
+    const fromLecture = currentPath ? courseFolderOf(currentPath) : null;
+    testCourse = next?.course.path ?? (choices.some((choice) => choice.path === fromLecture) ? fromLecture : null) ?? choices[0].path;
+  }
+  const course = testCourse ?? "";
+  const courseName = choices.find((choice) => choice.path === course)?.name ?? "";
+  testCourses.hidden = choices.length < 2;
+  testCourses.replaceChildren(
+    ...choices.map((choice) => {
+      const chip = makeButton(choice.name, "deck-chip", () => {
+        if (testCourse === choice.path) return;
+        testCourse = choice.path;
+        drawTests();
+      });
+      chip.setAttribute("aria-pressed", String(choice.path === course));
+      return chip;
+    }),
+  );
+
+  const shown = newest.filter((lecture) => courseFolderOf(lecture.path) === course);
+  const exams = await examsIn(course);
+  if (drawing !== testsDrawn || page !== "tests") return;
+  testShown = shown;
+  testSections = lectureSections(shown, course);
+
+  const next = exams.filter((group) => !group.past && group.date).sort((a, b) => (a.date ?? "").localeCompare(b.date ?? ""))[0];
+  const lastExam = exams
+    .filter((group) => group.past && group.date)
+    .map((group) => group.date!)
+    .sort()
+    .pop();
+  const since = lastExam ? new Date(`${lastExam}T23:59:59`).getTime() / 1000 : 0;
+  const twoWeeksAgo = Date.now() / 1000 - 14 * 24 * 60 * 60;
+  const pastTwoWeeks = () => {
+    const recent = shown.filter((lecture) => lecture.recorded_at > twoWeeksAgo).map((lecture) => lecture.path);
+    return recent.length > 0 ? recent : shown.slice(0, 1).map((lecture) => lecture.path);
+  };
+  const sinceLastExam = () => shown.filter((lecture) => lecture.recorded_at > since).map((lecture) => lecture.path);
+
   if (testCover === "one") {
     // the lecture you came from, or the newest one
-    if (!newest.some((lecture) => lecture.path === testLecture)) testLecture = currentPath || newest[0].path;
-    if (!newest.some((lecture) => lecture.path === testLecture)) testLecture = newest[0].path;
-    testLecturesTitle.textContent = "Which lecture";
-    testLectureList.replaceChildren(
-      ...newest.slice(0, 12).map((lecture) =>
-        testLectureRow(lecture, lecture.path === testLecture, "", () => {
-          testLecture = lecture.path;
-        }),
-      ),
-    );
-    await loadPracticeReady(newest.slice(0, 12).map((lecture) => lecture.path));
-    if (drawing === testsDrawn) showTestReadiness();
-    return;
+    if (!shown.some((lecture) => lecture.path === testLecture)) {
+      testLecture = shown.find((lecture) => lecture.path === currentPath)?.path ?? shown[0]?.path ?? "";
+    }
+    testLecturesTitle.textContent = courseName ? `Which lecture in ${courseName}` : "Which lecture";
+  } else if (next) {
+    testTitle = next.name;
+    testLecturesTitle.textContent = `Lectures for ${next.name} in ${courseName}`;
+    testExamMoments = next.notes.map((note) => ({ path: note.path, at: Math.floor(note.start_ms / 1000) }));
+  } else {
+    testLecturesTitle.textContent = courseName ? `Lectures in ${courseName}` : "Lectures";
+  }
+  // without an exam date there's no "since the last exam", so the card says what it does instead
+  const examWords = testCoverButtons.find((button) => button.dataset.cover === "exam")?.querySelector("span");
+  if (examWords) {
+    examWords.textContent = next
+      ? "Everything since the last exam, with what was said to be on it asked first."
+      : "Several lectures at once. Add an exam date on the course page to pick by exam.";
   }
 
-  testLecturesTitle.textContent = "Lectures";
-  testLectureList.replaceChildren();
-  const next = await findNextExam();
-  if (drawing !== testsDrawn || page !== "tests") return;
-  let shown: LectureSummary[];
-  if (!next) {
-    testLecturesTitle.textContent = "Your newest lectures (add exam dates on a course page to pick by exam)";
-    shown = newest.slice(0, 10);
-    testLectureList.replaceChildren(...shown.map((lecture) => testLectureRow(lecture, true, "")));
+  // what's ticked starts over for a different course or kind of test: everything since the last
+  // exam when there's one coming, otherwise the past two weeks
+  const picksFor = `${testCover}|${course}|${next?.name ?? ""}`;
+  if (picksFor !== testPicksFor) {
+    testPicksFor = picksFor;
+    testPicked.clear();
+    for (const path of next ? sinceLastExam() : pastTwoWeeks()) testPicked.add(path);
   } else {
-    const { course, group, groups } = next;
-    testTitle = group.name;
-    testLecturesTitle.textContent = `Lectures for ${group.name} in ${course.name}`;
-    testExamMoments = group.notes.map((note) => ({ path: note.path, at: Math.floor(note.start_ms / 1000) }));
-    // everything since the last exam that already happened is ticked, older ones aren't
-    const lastExam = groups
-      .filter((other) => other.past && other.date)
-      .map((other) => other.date!)
-      .sort()
-      .pop();
-    const since = lastExam ? new Date(`${lastExam}T23:59:59`).getTime() / 1000 : 0;
-    shown = newest.filter((lecture) => lectureIsIn(lecture.path, course.path));
-    testLectureList.replaceChildren(
-      ...shown.map((lecture) => {
-        const said = group.notes.filter((note) => note.path === lecture.path).length;
-        return testLectureRow(lecture, lecture.recorded_at > since, said ? `${said} about the exam` : "");
-      }),
-    );
+    for (const path of [...testPicked]) if (!shown.some((lecture) => lecture.path === path)) testPicked.delete(path);
   }
+
+  // quick ways to pick, for a test of more than one lecture
+  testQuickPicks = [];
+  if (testCover !== "one" && shown.length > 1) {
+    const quick: [string, () => string[]][] = [];
+    if (next) quick.push([lastExam ? "Since the last exam" : "Everything so far", sinceLastExam]);
+    quick.push(["Past 2 weeks", pastTwoWeeks], ["All", () => shown.map((lecture) => lecture.path)], ["None", () => []]);
+    testQuickPicks = quick.map(([label, paths]) => ({
+      paths,
+      button: makeButton(label, "test-quick-pick", () => {
+        testPicked.clear();
+        for (const path of paths()) testPicked.add(path);
+        drawTestList();
+      }),
+    }));
+  }
+  testQuick.replaceChildren(...testQuickPicks.map((pick) => pick.button));
+
+  drawTestList();
   await loadPracticeReady(shown.map((lecture) => lecture.path));
   if (drawing === testsDrawn) showTestReadiness();
+}
+
+// which section boxes are open, kept for each course. at first: the newest one, and in One
+// lecture the one with the lecture picked
+function openTestSections() {
+  let open: string[] | null = null;
+  try {
+    const saved = JSON.parse(localStorage.getItem("testOpen") ?? "{}") as Record<string, string[]>;
+    const keys = saved[testCourse ?? ""];
+    if (Array.isArray(keys)) {
+      // ones saved before a folder was renamed don't count
+      const still = keys.filter((key) => testSections.some((section) => section.key === key));
+      if (still.length > 0 || keys.length === 0) open = still;
+    }
+  } catch {
+    // starts the usual way
+  }
+  const keys = new Set(open ?? (testSections[0] ? [testSections[0].key] : []));
+  if (testCover === "one") {
+    const picked = testSections.find((section) => section.lectures.some((lecture) => lecture.path === testLecture));
+    if (picked) keys.add(picked.key);
+  }
+  return keys;
+}
+
+function saveOpenTestSections(keys: Set<string>) {
+  try {
+    const saved = JSON.parse(localStorage.getItem("testOpen") ?? "{}") as Record<string, string[]>;
+    saved[testCourse ?? ""] = [...keys];
+    localStorage.setItem("testOpen", JSON.stringify(saved));
+  } catch {
+    // they just won't be remembered
+  }
+}
+
+function drawTestList() {
+  if (testSections.length === 0) {
+    testLectureList.replaceChildren(makeText("p", "test-empty", "No lectures in this course yet."));
+    showTestReadiness();
+    return;
+  }
+  const open = openTestSections();
+  const saidAbout = (path: string) => testExamMoments.filter((moment) => moment.path === path).length;
+  testLectureList.replaceChildren(
+    ...testSections.map((section) => {
+      const box = document.createElement("section");
+      box.className = "test-section";
+      box.dataset.key = section.key;
+      const isOpen = open.has(section.key);
+      box.classList.toggle("open", isOpen);
+
+      const head = document.createElement("div");
+      head.className = "test-section-head";
+      if (testCover !== "one") {
+        // ticks or unticks the whole section
+        const all = document.createElement("input");
+        all.type = "checkbox";
+        all.className = "test-section-all";
+        all.setAttribute("aria-label", `Pick all of ${section.title}`);
+        all.addEventListener("change", () => {
+          for (const lecture of section.lectures) {
+            if (all.checked) testPicked.add(lecture.path);
+            else testPicked.delete(lecture.path);
+          }
+          for (const row of box.querySelectorAll<HTMLInputElement>(".test-lecture input")) row.checked = all.checked;
+          showTestReadiness();
+        });
+        head.append(all);
+      }
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "test-section-toggle";
+      toggle.setAttribute("aria-expanded", String(isOpen));
+      const words = document.createElement("span");
+      words.className = "test-section-words";
+      words.append(makeText("span", "test-section-title", section.title), makeText("span", "test-section-detail", ""));
+      toggle.append(words, makeText("span", "test-section-picked", ""), makeText("span", "topic-group-arrow", ""));
+      toggle.addEventListener("click", () => {
+        const keys = openTestSections();
+        if (keys.has(section.key)) keys.delete(section.key);
+        else keys.add(section.key);
+        saveOpenTestSections(keys);
+        drawTestList();
+        testLectureList.querySelector<HTMLElement>(`.test-section[data-key="${CSS.escape(section.key)}"] .test-section-toggle`)?.focus();
+      });
+      head.append(toggle);
+      box.append(head);
+
+      if (isOpen) {
+        const rows = document.createElement("div");
+        rows.className = "test-section-rows";
+        for (const lecture of section.lectures) {
+          const said = saidAbout(lecture.path);
+          rows.append(testLectureRow(lecture, said ? `${said} about the exam` : ""));
+        }
+        box.append(rows);
+      }
+      return box;
+    }),
+  );
+  showTestReadiness();
 }
 
 async function loadPracticeReady(paths: string[]) {
@@ -7605,9 +8929,8 @@ async function loadPracticeReady(paths: string[]) {
 }
 
 function pickedTestLectures() {
-  return [...testLectureList.querySelectorAll<HTMLElement>(".test-lecture")]
-    .filter((row) => row.querySelector<HTMLInputElement>("input")!.checked)
-    .map((row) => row.dataset.path!);
+  if (testCover === "one") return testShown.some((lecture) => lecture.path === testLecture) ? [testLecture] : [];
+  return testShown.filter((lecture) => testPicked.has(lecture.path)).map((lecture) => lecture.path);
 }
 
 // each row says whether it has questions yet, and the buttons say what pressing them will do
@@ -7629,6 +8952,35 @@ function showTestReadiness() {
     } else {
       label.textContent = count === 0 ? "No questions" : `${count} ${count === 1 ? "question" : "questions"}`;
     }
+  }
+  // each section says how much of it is picked and how much isn't ready
+  for (const box of testLectureList.querySelectorAll<HTMLElement>(".test-section")) {
+    const section = testSections.find((other) => other.key === box.dataset.key);
+    if (!section) continue;
+    const paths = section.lectures.map((lecture) => lecture.path);
+    const notReady = proNames ? paths.filter((path) => practiceReady.get(path) == null && !practiceMaking.has(path)).length : 0;
+    const detail = box.querySelector<HTMLElement>(".test-section-detail")!;
+    detail.textContent = countOf(paths.length, "lecture") + (notReady > 0 ? ` · ${notReady} not ready` : "");
+    const picked = box.querySelector<HTMLElement>(".test-section-picked")!;
+    if (testCover === "one") {
+      picked.textContent = paths.includes(testLecture) ? "Picked" : "";
+    } else {
+      const here = paths.filter((path) => testPicked.has(path)).length;
+      picked.textContent = here === 0 ? "" : here === paths.length ? "All picked" : `${here} of ${paths.length} picked`;
+      const all = box.querySelector<HTMLInputElement>(".test-section-all");
+      if (all) {
+        all.checked = here === paths.length;
+        all.indeterminate = here > 0 && here < paths.length;
+      }
+    }
+  }
+  // the quick pick that matches what's ticked stays lit (just the first, when two pick the same)
+  const ticked = [...testPicked].sort().join("|");
+  let lit = false;
+  for (const pick of testQuickPicks) {
+    const matches: boolean = !lit && [...pick.paths()].sort().join("|") === ticked;
+    pick.button.setAttribute("aria-pressed", String(matches));
+    lit ||= matches;
   }
   const picked = pickedTestLectures();
   const ready = picked.filter((path) => (practiceReady.get(path) ?? 0) > 0);
@@ -7694,18 +9046,13 @@ makeTestButton.addEventListener("click", async () => {
   if (testFocusBox.checked) first.push(...(await focusMoments(ready)));
   makeTestButton.disabled = true;
   try {
-    const questions = await invoke<TestQuestion[]>("plugin:lecture-pro|practice_test", { lectures: ready, count, kinds, first });
     const lecture = allLectures.find((other) => other.path === ready[0]);
     const title = testCover === "exam" && testTitle ? testTitle : ready.length === 1 && lecture ? lectureName(lecture) : "Your lectures";
-    testRun = {
-      title,
-      questions,
-      answers: questions.map(() => ({ picked: null, typed: "", checked: false, right: null, skipped: false })),
-      at: 0,
-      exam: testCover === "exam" ? testExamMoments : [],
-      saved: false,
-    };
-    showingResults = false;
+    const started = await beginTest(ready, count, kinds, first, title, testCover === "exam" ? testExamMoments : []);
+    if (!started) {
+      testNote.textContent = "No questions of those kinds in these lectures. Try ticking another kind.";
+      return;
+    }
     // the ones that weren't ready get made for next time
     const missing = picked.filter((path) => practiceReady.get(path) == null && !practiceMaking.has(path));
     if (missing.length > 0) prepareTests(missing);
@@ -7716,6 +9063,17 @@ makeTestButton.addEventListener("click", async () => {
     makeTestButton.disabled = false;
   }
 });
+
+// asks Pro for the questions and starts the test. false when none came back (an empty test
+// would have nothing to show)
+async function beginTest(lectures: string[], count: number, kinds: TestKind[], first: { path: string; at: number }[], title: string, exam: { path: string; at: number }[]) {
+  const questions = await invoke<TestQuestion[]>("plugin:lecture-pro|practice_test", { lectures, count, kinds, first });
+  if (questions.length === 0) return false;
+  testRun = { wordsFrom: Math.floor(Math.random() * 1000), title, questions, answers: freshAnswers(questions), at: 0, exam, saved: false };
+  showingResults = false;
+  if (testRun.answers.some((answer) => answer.usingMath)) loadMathpad();
+  return true;
+}
 
 // the starred topics and the ones you missed, in the courses these lectures are in
 async function focusMoments(paths: string[]) {
@@ -7767,7 +9125,174 @@ function hearItButton(question: { path: string; at: number | null }) {
   return makeButton(`Hear it in ${lectureTitleOf(question.path)} at ${formatTime(at * 1000)}`, "hear-it", () => hearMoment(question.path, at));
 }
 
+// keeps what's in the math box showing now, before the question is drawn again
+let saveMathBox: (() => void) | null = null;
+
+// where you write a short answer: words, or the math box. the switch under it changes which
+function answerBox(answer: TestAnswer) {
+  const area = document.createElement("div");
+  area.className = "test-answer";
+  const usingMath = answer.usingMath && !mathpadBroken;
+  let keys: HTMLElement | null = null;
+
+  if (usingMath && mathpad) {
+    const loaded = mathpad;
+    const box = loaded.makeMathBox(answer.math, "Type your answer here", (latex) => (answer.math = latex));
+    saveMathBox = () => (answer.math = loaded.mathIn(box.field));
+    area.append(box.element);
+    keys = mathpad.makeMathKeys(box.field);
+    keys.hidden = !mathKeysOpen();
+  } else if (usingMath) {
+    // only the first time, and it's quick
+    const waiting = document.createElement("div");
+    waiting.className = "math-box waiting";
+    waiting.append(makeText("span", "math-box-hint", "Getting the math box ready…"));
+    area.append(waiting);
+    loadMathpad().then(() => {
+      if (testRun && !showingResults && waiting.isConnected) drawTestRun();
+    });
+  } else {
+    const typed = document.createElement("textarea");
+    typed.className = "test-typed";
+    typed.rows = 3;
+    typed.placeholder = "Type your answer here";
+    typed.value = answer.typed;
+    typed.addEventListener("input", () => (answer.typed = typed.value));
+    area.append(typed);
+  }
+
+  const tools = document.createElement("div");
+  tools.className = "answer-tools";
+  if (!mathpadBroken) {
+    const modes = document.createElement("div");
+    modes.className = "answer-modes";
+    modes.setAttribute("role", "group");
+    modes.setAttribute("aria-label", "Write it in");
+    for (const [label, math] of [["Words", false], ["Math", true]] as const) {
+      const button = makeButton(label, "", () => {
+        if (answer.usingMath === math) return;
+        answer.usingMath = math;
+        drawTestRun();
+      });
+      button.setAttribute("aria-pressed", String(answer.usingMath === math));
+      modes.append(button);
+    }
+    tools.append(modes);
+  }
+  if (keys) {
+    const panel = keys;
+    tools.append(makeText("span", "answer-tip", "/ makes a fraction, ^ a power, sqrt a root"));
+    const toggle = makeButton(panel.hidden ? "Math keys" : "Hide math keys", "answer-keys-button", () => {
+      panel.hidden = !panel.hidden;
+      toggle.textContent = panel.hidden ? "Math keys" : "Hide math keys";
+      toggle.setAttribute("aria-expanded", String(!panel.hidden));
+      try {
+        localStorage.setItem("mathKeys", panel.hidden ? "closed" : "open");
+      } catch {
+        // they just start closed next time
+      }
+      area.querySelector<HTMLElement>("math-field")?.focus();
+    });
+    toggle.setAttribute("aria-expanded", String(!panel.hidden));
+    // the box keeps the keyboard while you open and close them
+    toggle.addEventListener("mousedown", (event) => event.preventDefault());
+    tools.append(toggle);
+  }
+  area.append(tools);
+  if (keys) area.append(keys);
+  return area;
+}
+
+function mathKeysOpen() {
+  try {
+    return localStorage.getItem("mathKeys") === "open";
+  } catch {
+    return false;
+  }
+}
+
+// what you wrote, once the answer is showing
+function yourAnswer(answer: TestAnswer) {
+  const yours = document.createElement("div");
+  yours.className = "test-yours";
+  yours.append(makeText("span", "test-key-label", "Your answer"));
+  const words = document.createElement("span");
+  const written = answer.usingMath && !mathpadBroken ? (answer.math ? `$${answer.math}$` : "") : answer.typed.trim();
+  if (!written) words.className = "test-yours-empty";
+  words.append(...(written ? cardText(written) : [document.createTextNode(answer.skipped ? "Skipped" : "You didn't write one")]));
+  yours.append(words);
+  return yours;
+}
+
+// a short answer the calculator can compare with the key (math, or a number): the same answer
+// written another way is marked right by itself. words, and anything it can't read, you check
+// yourself the way you always did
+async function compareWithKey(run: TestRun, index: number) {
+  const answer = run.answers[index];
+  const question = run.questions[index];
+  const written = answer.usingMath && !mathpadBroken ? answer.math.trim() : answer.typed.trim();
+  if (!written || answer.right !== null) return;
+  let match: { verdict: "same" | "different" | "unknown"; missing_constant: boolean } | null;
+  try {
+    match = await invoke("plugin:lecture-pro|answer_matches", { typed: answer.usingMath ? `$${written}$` : written, key: question.answer });
+  } catch {
+    return;
+  }
+  // moved on, already graded it yourself, or nothing came back (an older Pro)
+  if (!match || testRun !== run || answer.right !== null || (match.verdict !== "same" && match.verdict !== "different")) return;
+  answer.matched = match.verdict;
+  if (match.verdict === "same") {
+    answer.right = true;
+    answer.noConstant = match.missing_constant;
+  }
+  if (run.at === index && !showingResults) drawTestRun();
+}
+
+// what it says when you check an answer. a different one each question, never the same twice in
+// a row, kind either way
+const RIGHT_WORDS = ["Right", "That's it", "Correct", "Nailed it", "Yes, exactly", "Spot on", "You've got it", "Exactly right", "Good one"];
+const WRONG_WORDS = ["Not quite", "Not this time", "That's not it", "Not the one", "Good try, but no", "Missed this one", "Not quite right"];
+
+function verdictWords(run: TestRun, index: number, right: boolean) {
+  const words = right ? RIGHT_WORDS : WRONG_WORDS;
+  return words[(run.wordsFrom + index) % words.length];
+}
+
+// the ⚠ check, the same as notes and cards: a number in the answer that wasn't said around that
+// part of class. the wrong choices are left out (they're meant to be wrong), and so is a
+// statement that's false on purpose
+const testFlags = new WeakMap<TestQuestion, string[]>();
+
+function testCheckText(question: TestQuestion) {
+  const parts = [question.answer === "true" || question.answer === "false" ? "" : question.answer, question.why ?? ""];
+  if (question.kind !== "truefalse" || question.answer === "true") parts.unshift(question.question);
+  return parts.filter(Boolean).join("\n");
+}
+
+function flagTestAnswer(run: TestRun, index: number, card: HTMLElement) {
+  const question = run.questions[index];
+  // checked by the calculator or the checker: no ⚠ (see drawCards)
+  if (verified(question.checked)) return;
+  const show = (numbers: string[]) => {
+    if (numbers.length === 0 || card.querySelector(".number-check")) return;
+    const warning = numberWarning(numbers);
+    warning.textContent = warning.textContent!.replace("Click the time to check it", "The answer key may be wrong here");
+    card.querySelector(".test-question")!.after(warning);
+  };
+  const known = testFlags.get(question);
+  if (known) return show(known);
+  const text = testCheckText(question);
+  if (!text) return;
+  notSaid(question.path, [{ text, at: question.at }]).then(([numbers]) => {
+    testFlags.set(question, numbers ?? []);
+    // still on this question?
+    if (testRun === run && run.at === index && card.isConnected) show(numbers ?? []);
+  });
+}
+
 function drawTestRun() {
+  saveMathBox?.();
+  saveMathBox = null;
   const run = testRun!;
   const question = run.questions[run.at];
   const answer = run.answers[run.at];
@@ -7827,29 +9352,28 @@ function drawTestRun() {
     });
     card.append(list);
   } else {
-    const typed = document.createElement("textarea");
-    typed.className = "test-typed";
-    typed.rows = 3;
-    typed.placeholder = "Your answer. It's only for you, you check it yourself";
-    typed.value = answer.typed;
-    typed.disabled = answer.checked;
-    typed.addEventListener("input", () => (answer.typed = typed.value));
-    card.append(typed);
+    card.append(answer.checked ? yourAnswer(answer) : answerBox(answer));
     if (answer.checked) {
       const key = document.createElement("div");
       key.className = "test-key";
       key.append(makeText("span", "test-key-label", "The answer"));
       const keyWords = document.createElement("span");
-      keyWords.append(...noteText(question.answer));
+      keyWords.append(...cardText(question.answer));
       key.append(keyWords);
       card.append(key);
     }
   }
 
+  if (answer.checked) flagTestAnswer(run, run.at, card);
+
   if (answer.checked && answer.right !== null) {
     const verdict = document.createElement("div");
     verdict.className = `test-verdict ${answer.right ? "right" : "wrong"}`;
-    verdict.append(makeText("strong", "", answer.right ? "Right" : "Not quite"));
+    verdict.append(makeText("strong", "", verdictWords(run, run.at, answer.right)));
+    if (answer.matched === "same") {
+      verdict.append(makeText("span", "test-matched", "It's the answer key, written another way."));
+      if (answer.noConstant) verdict.append(makeText("span", "test-matched", "Remember the + C on an indefinite integral."));
+    }
     if (question.why) {
       const why = document.createElement("span");
       why.append(...noteText(question.why));
@@ -7859,6 +9383,9 @@ function drawTestRun() {
     if (hear) verdict.append(hear);
     card.append(verdict);
   }
+
+  // how the answer key was checked, once you've answered (it gives the answer away)
+  if (answer.checked && !answer.skipped) card.append(checkLine({ kind: "question", path: question.path, question }));
 
   const actions = document.createElement("div");
   actions.className = "test-actions";
@@ -7882,6 +9409,7 @@ function drawTestRun() {
         makeButton("Show the answer", "study-button primary", () => {
           answer.checked = true;
           drawTestRun();
+          compareWithKey(run, run.at);
         }),
       );
     } else {
@@ -7901,6 +9429,7 @@ function drawTestRun() {
     };
     const hear = hearItButton(question);
     if (hear) actions.append(hear);
+    if (answer.matched === "different") actions.append(makeText("span", "test-mismatch", "This doesn't look like the answer key"));
     actions.append(makeButton("I missed it", "study-button", () => grade(false)), makeButton("I got it", "study-button primary", () => grade(true)));
   } else {
     actions.append(makeButton(last ? "See how it went" : "Next question", "study-button primary", next));
@@ -7908,18 +9437,20 @@ function drawTestRun() {
 
   testRunBox.replaceChildren(top, bar, card, actions);
   // a short answer starts in its box. otherwise the main button is where Return goes
-  const box = card.querySelector<HTMLTextAreaElement>(".test-typed:not(:disabled)");
+  const box = card.querySelector<HTMLElement>(".test-typed, math-field");
   if (box) box.focus({ preventScroll: true });
   else actions.querySelector<HTMLButtonElement>(".study-button.primary:not(:disabled)")?.focus({ preventScroll: true });
 }
 
 // 1 to 4 or A to D picks a choice, T or F for true or false, Return presses the main button.
-// typing in the answer box is left alone, ⌘Return there shows the answer
+// typing in the answer box is left alone, ⌘Return there shows the answer. the math box is one
+// line, so Return there does too
 document.addEventListener("keydown", (event) => {
   if (page !== "tests" || !testRun || showingResults || event.altKey || event.ctrlKey) return;
   if (document.querySelector("dialog[open]")) return;
-  const typing = (event.target as HTMLElement).closest("textarea, input");
-  if (typing && !(event.key === "Enter" && event.metaKey)) return;
+  const typing = (event.target as HTMLElement).closest("textarea, input, math-field");
+  const submits = event.key === "Enter" && (event.metaKey || typing?.tagName === "MATH-FIELD");
+  if (typing && !submits) return;
   const question = testRun.questions[testRun.at];
   const answer = testRun.answers[testRun.at];
   if (event.metaKey && event.key !== "Enter") return;
@@ -7997,9 +9528,10 @@ function drawTestResults(): void {
         const questions = missed.map(({ question }) => question);
         testRun = {
           ...run,
+          wordsFrom: run.wordsFrom + 7,
           title: `${run.title}, again`,
           questions,
-          answers: questions.map(() => ({ picked: null, typed: "", checked: false, right: null, skipped: false })),
+          answers: freshAnswers(questions),
           at: 0,
           saved: false,
         };
@@ -8078,6 +9610,7 @@ listen<[string, number]>("practice-progress", (event) => {
   practiceMaking.set(path, progress);
   if (page === "tests" && !testRun) showTestReadiness();
   if (page === "focus") showFocusWaiting();
+  redrawTestTab(path);
 });
 
 listen<[string, string]>("practice-waiting", (event) => {
@@ -8085,6 +9618,7 @@ listen<[string, string]>("practice-waiting", (event) => {
   practiceMaking.set(path, why);
   if (page === "tests" && !testRun) showTestReadiness();
   if (page === "focus") showFocusWaiting();
+  redrawTestTab(path);
 });
 
 listen<string>("practice-ready", async (event) => {
@@ -8094,6 +9628,32 @@ listen<string>("practice-ready", async (event) => {
   await loadPracticeReady([path]);
   if (page === "tests" && !testRun) showTestReadiness();
   if (page === "focus") drawFocus();
+  redrawTestTab(path);
+});
+
+// topics come before a lecture's questions, and on their own for Find their topics
+listen<[string, number]>("topics-progress", (event) => {
+  const [path, progress] = event.payload;
+  topicsMaking.set(path, progress);
+  if (page === "focus") showFocusWaiting();
+});
+
+listen<[string, string]>("topics-waiting", (event) => {
+  const [path, why] = event.payload;
+  topicsMaking.set(path, why);
+  if (page === "focus") showFocusWaiting();
+});
+
+listen<string>("topics-ready", (event) => {
+  topicsMaking.delete(event.payload);
+  if (page === "focus") drawFocus();
+});
+
+listen<[string, string]>("topics-stopped", (event) => {
+  const [path, why] = event.payload;
+  topicsMaking.delete(path);
+  if (why && page === "focus") showToast(`Couldn't find the topics in ${lectureTitleOf(path)}. ${why}`, 5000);
+  if (page === "focus") drawFocus();
 });
 
 listen<[string, string]>("practice-stopped", (event) => {
@@ -8102,7 +9662,13 @@ listen<[string, string]>("practice-stopped", (event) => {
   if (why) practiceTrouble.set(path, why);
   if (page === "tests" && !testRun) showTestReadiness();
   if (page === "focus") drawFocus();
+  redrawTestTab(path);
 });
+
+// the Practice test tab under Flashcards, when it's showing this lecture
+function redrawTestTab(path: string) {
+  if (page === "cards" && studying && studyMode === "test" && currentPath === path) drawCards();
+}
 
 // --- Focus topics (Pro): every topic a course taught, followed from lecture to lecture.
 // starred ones and the ones you missed on a test go first, and practice tests ask about them
@@ -8179,8 +9745,10 @@ function focusEmpty(title: string, words: string) {
 function showFocusWaiting() {
   const shown = focusShown;
   if (!shown) return;
-  const making = shown.waiting.filter((path) => practiceMaking.has(path));
-  const missing = shown.waiting.filter((path) => !practiceMaking.has(path) && !practiceTrouble.has(path));
+  // getting practice questions ready makes the topics too, first
+  const finding = (path: string) => topicsMaking.has(path) || practiceMaking.has(path);
+  const making = shown.waiting.filter(finding);
+  const missing = shown.waiting.filter((path) => !finding(path) && !practiceTrouble.has(path));
   focusWaiting.hidden = making.length === 0 && missing.length === 0;
   if (making.length > 0) {
     focusWaiting.replaceChildren(
@@ -8191,17 +9759,18 @@ function showFocusWaiting() {
     focusWaiting.replaceChildren(
       makeText("span", "", `${missing.length === 1 ? "1 lecture doesn't" : `${missing.length} lectures don't`} have topics yet.`),
       makeButton(`Find ${missing.length === 1 ? "its" : "their"} topics`, "study-button", () => {
-        for (const path of missing) practiceMaking.set(path, "soon");
+        for (const path of missing) topicsMaking.set(path, "soon");
         showFocusWaiting();
-        invoke<string>("plugin:lecture-pro|prepare_practice", { paths: missing })
+        // just the topics first, about a minute a lecture. the practice questions come after
+        invoke<string>("plugin:lecture-pro|find_topics", { paths: missing })
           .then((when) => {
             if (when === "done") {
-              for (const path of missing) practiceMaking.delete(path);
+              for (const path of missing) topicsMaking.delete(path);
               drawFocus();
             }
           })
           .catch((error) => {
-            for (const path of missing) practiceMaking.delete(path);
+            for (const path of missing) topicsMaking.delete(path);
             showToast(String(error), 5000);
             showFocusWaiting();
           });
@@ -8210,15 +9779,18 @@ function showFocusWaiting() {
   }
 }
 
+// the topics, in boxes you open and close: Your focus (starred, and what you missed on a test)
+// first, then one box per section, like 7.4, in the order they were taught. a course has 80
+// topics or more, too many for one list (Dec 17). a lecture that isn't in a section is its own box
+// back: topics first taught in an earlier box that came up again in this one, with when
+type TopicBack = { topic: CourseTopic; seen: TopicAppearance[]; from: string };
+type TopicGroup = { key: string; title: string; detail: string; topics: CourseTopic[]; back: TopicBack[]; first: number; focus: boolean };
+
+const FOCUS_GROUP = "focus";
+
 function drawFocusTopics() {
   const shown = focusShown;
   if (!shown) return;
-  const search = focusInput.value.trim().toLowerCase();
-  // starred first, then the ones you're missing, then the furthest along, newest first
-  const latest = (topic: CourseTopic) => Math.max(...topic.appearances.map((seen) => recordedAt(seen.path)));
-  const topics = [...shown.topics]
-    .filter((topic) => !search || topic.name.toLowerCase().includes(search))
-    .sort((a, b) => Number(b.starred) - Number(a.starred) || b.missed - a.missed || latest(b) - latest(a));
   if (shown.topics.length === 0) {
     focusList.replaceChildren(
       focusEmpty(
@@ -8228,11 +9800,260 @@ function drawFocusTopics() {
     );
     return;
   }
-  if (topics.length === 0) {
+  const search = focusInput.value.trim().toLowerCase();
+  const matching = shown.topics.filter((topic) => !search || topic.name.toLowerCase().includes(search));
+  if (matching.length === 0) {
     focusList.replaceChildren(focusEmpty(`Nothing called “${focusInput.value.trim()}” yet`, "It hasn't come up in this course's lectures, or it goes by another name. Try a shorter word."));
     return;
   }
-  focusList.replaceChildren(...topics.map(topicCard));
+
+  const groups = topicGroups(matching);
+  const open = openTopicGroups(groups);
+  const parts: HTMLElement[] = [];
+  if (!search) {
+    // how many, and a way to open or close them all at once
+    const lectures = new Set(shown.topics.flatMap((topic) => topic.appearances.map((seen) => seen.path))).size;
+    const bar = document.createElement("div");
+    bar.className = "focus-bar";
+    const allOpen = groups.every((group) => open.has(group.key));
+    bar.append(
+      makeText("span", "focus-count", `${countOf(shown.topics.length, "topic")} from ${countOf(lectures, "lecture")}`),
+      makeButton(allOpen ? "Close all" : "Open all", "focus-all", () => {
+        saveOpenTopicGroups(allOpen ? [] : groups.map((group) => group.key));
+        drawFocusTopics();
+      }),
+    );
+    parts.push(bar);
+  }
+  // while you search, every box with a match starts open (close one and it stays closed for that
+  // search), and the ones you had open come back after
+  if (search !== focusSearchFor) {
+    focusSearchFor = search;
+    focusSearchClosed.clear();
+  }
+  for (const group of groups) parts.push(topicGroupBox(group, search ? !focusSearchClosed.has(group.key) : open.has(group.key)));
+  focusList.replaceChildren(...parts);
+}
+
+// the box a lecture's topics go in: its section, or the lecture itself if it isn't in one
+function topicGroupKey(path: string) {
+  const place = placeOfLecture(path);
+  return place !== null && place.includes("/") ? `section:${place}` : `lecture:${path}`;
+}
+
+function topicGroups(topics: CourseTopic[]): TopicGroup[] {
+  const groups = new Map<string, TopicGroup>();
+  const groupFor = (path: string) => {
+    const key = topicGroupKey(path);
+    let group = groups.get(key);
+    if (!group) {
+      const place = placeOfLecture(path);
+      const lecture = allLectures.find((other) => other.path === path);
+      const title = key.startsWith("section:") && place ? folderTitle(place, 1) : lecture ? lectureName(lecture) : "A lecture";
+      group = { key, title, detail: "", topics: [], back: [], first: Infinity, focus: false };
+      groups.set(key, group);
+    }
+    group.first = Math.min(group.first, recordedAt(path));
+    return group;
+  };
+  for (const topic of topics) {
+    const [firstSeen, ...later] = topic.appearances;
+    if (!firstSeen) continue;
+    const home = groupFor(firstSeen.path);
+    home.topics.push(topic);
+    // it came back in a later section: it shows there too, as a short row that leads back here
+    const elsewhere = new Map<string, TopicAppearance[]>();
+    for (const seen of later) {
+      const key = topicGroupKey(seen.path);
+      if (key === home.key) continue;
+      groupFor(seen.path);
+      elsewhere.set(key, [...(elsewhere.get(key) ?? []), seen]);
+    }
+    for (const [key, seen] of elsewhere) groups.get(key)!.back.push({ topic, seen, from: home.title });
+  }
+  // in the order they were taught: by lecture, then by when in the lecture
+  const when = (seen: TopicAppearance) => recordedAt(seen.path) * 100_000 + (seen.at ?? 0);
+  const sections = [...groups.values()].sort((a, b) => a.first - b.first);
+  for (const group of sections) {
+    group.topics.sort((a, b) => when(a.appearances[0]) - when(b.appearances[0]));
+    group.back.sort((a, b) => when(a.seen[0]) - when(b.seen[0]));
+    const lectures = new Set([...group.topics.map((topic) => topic.appearances[0].path), ...group.back.flatMap((back) => back.seen.map((seen) => seen.path))]);
+    group.detail = groupDetail(group, lectures.size);
+  }
+
+  const focus = topics.filter((topic) => topic.starred || topic.missed > 0);
+  if (focus.length === 0) return sections;
+  const latest = (topic: CourseTopic) => Math.max(...topic.appearances.map((seen) => recordedAt(seen.path)));
+  focus.sort((a, b) => Number(b.starred) - Number(a.starred) || b.missed - a.missed || latest(b) - latest(a));
+  const yours: TopicGroup = {
+    key: FOCUS_GROUP,
+    title: "Your focus",
+    detail: `${countOf(focus.length, "topic")}. Starred, and the ones you missed on a test`,
+    topics: focus,
+    back: [],
+    first: 0,
+    focus: true,
+  };
+  return [yours, ...sections];
+}
+
+function countOf(count: number, thing: string) {
+  return `${count} ${thing}${count === 1 ? "" : "s"}`;
+}
+
+function groupDetail(group: TopicGroup, lectures: number) {
+  const topics = group.topics;
+  const words = [group.back.length > 0 ? `${topics.length} new` : countOf(topics.length, "topic")];
+  if (group.back.length > 0) words.push(`${group.back.length} back from earlier`);
+  if (lectures > 1) words.push(`from ${lectures} lectures`);
+  const missed = topics.filter((topic) => topic.missed > 0).length;
+  const starred = topics.filter((topic) => topic.starred).length;
+  if (missed > 0) words.push(`${missed} missed on a test`);
+  if (starred > 0) words.push(`${starred} starred`);
+  return words.join(" · ");
+}
+
+// which boxes are open, kept for each course. the first time: Your focus, or the newest section.
+// boxes saved before a folder was renamed don't count, so it doesn't start with everything closed
+function openTopicGroups(groups: TopicGroup[]) {
+  try {
+    const saved = JSON.parse(localStorage.getItem("focusOpen") ?? "{}") as Record<string, string[]>;
+    const keys = saved[focusCourse];
+    if (Array.isArray(keys)) {
+      const still = keys.filter((key) => groups.some((group) => group.key === key));
+      if (still.length > 0 || keys.length === 0) return new Set(still);
+    }
+  } catch {
+    // starts the usual way
+  }
+  const start = groups.find((group) => group.focus) ?? groups[groups.length - 1];
+  return new Set(start ? [start.key] : []);
+}
+
+function saveOpenTopicGroups(keys: string[]) {
+  try {
+    const saved = JSON.parse(localStorage.getItem("focusOpen") ?? "{}") as Record<string, string[]>;
+    saved[focusCourse] = keys;
+    localStorage.setItem("focusOpen", JSON.stringify(saved));
+  } catch {
+    // they just won't be remembered
+  }
+}
+
+let topicGroupCount = 0;
+let focusSearchFor = "";
+const focusSearchClosed = new Set<string>();
+
+function topicGroupBox(group: TopicGroup, open: boolean) {
+  const box = document.createElement("section");
+  box.className = "topic-group";
+  box.classList.toggle("focus", group.focus);
+  box.classList.toggle("open", open);
+  const bodyId = `topic-group-${++topicGroupCount}`;
+
+  const head = document.createElement("button");
+  head.type = "button";
+  head.className = "topic-group-head";
+  head.setAttribute("aria-expanded", String(open));
+  head.setAttribute("aria-controls", bodyId);
+  const words = document.createElement("span");
+  words.className = "topic-group-words";
+  words.append(makeText("span", "topic-group-title", group.title), makeText("span", "topic-group-detail", group.detail));
+  head.append(makeText("span", "topic-group-arrow", ""), words, makeText("span", "topic-group-count", String(group.topics.length + group.back.length)));
+  head.addEventListener("click", () => {
+    if (focusInput.value.trim()) {
+      if (focusSearchClosed.has(group.key)) focusSearchClosed.delete(group.key);
+      else focusSearchClosed.add(group.key);
+    } else {
+      const keys = new Set(openTopicGroupsNow());
+      if (keys.has(group.key)) keys.delete(group.key);
+      else keys.add(group.key);
+      saveOpenTopicGroups([...keys]);
+    }
+    // keep this box where it is on screen while the ones above it open or close
+    const top = head.getBoundingClientRect().top;
+    drawFocusTopics();
+    const again = [...focusList.querySelectorAll<HTMLElement>(".topic-group-head")].find((other) => other.dataset.group === group.key);
+    if (again) {
+      const app = again.closest<HTMLElement>(".app");
+      if (app) app.scrollTop += again.getBoundingClientRect().top - top;
+      again.focus({ preventScroll: true });
+    }
+  });
+  head.dataset.group = group.key;
+  box.dataset.group = group.key;
+  box.append(head);
+
+  // only the open ones draw their cards, so a long course stays quick
+  if (open) {
+    const body = document.createElement("div");
+    body.className = "topic-group-body";
+    body.id = bodyId;
+    body.append(...group.topics.map(topicCard));
+    if (group.back.length > 0) body.append(topicsBack(group.back));
+    box.append(body);
+  }
+  return box;
+}
+
+// topics from an earlier section that this one went back over: a short row each, and the name
+// opens the full card where it was first taught
+const CAME_BACK = ["", "Came up again", "Practiced here", "Went further here"];
+
+function topicsBack(back: TopicBack[]) {
+  const list = document.createElement("div");
+  list.className = "topic-back-list";
+  list.append(makeText("p", "topic-back-title", "Back from earlier"));
+  for (const { topic, seen, from } of back) {
+    const row = document.createElement("div");
+    row.className = "topic-back";
+    const name = makeButton(topic.name, "topic-back-name", () => showTopicCard(topic));
+    name.title = `Open ${topic.name} where it was first taught`;
+    row.append(name, makeText("span", "topic-back-where", `first in ${from}`));
+    const level = Math.max(...seen.map((each) => each.level));
+    row.append(makeText("span", `topic-back-level level-${level}`, CAME_BACK[level] ?? ""));
+    if (topic.starred) row.append(makeText("span", "topic-back-star", "★ Focusing"));
+    if (topic.missed > 0) row.append(makeText("span", "topic-missed", `Missed ${topic.missed} on a test`));
+    for (const each of seen) {
+      if (each.at === null) continue;
+      const at = each.at;
+      const lecture = allLectures.find((other) => other.path === each.path);
+      const time = makeButton(formatTime(at * 1000), "notes-time", () => hearMoment(each.path, at));
+      if (lecture) time.title = `${lectureName(lecture)} at ${formatTime(at * 1000)}`;
+      row.append(time);
+    }
+    list.append(row);
+  }
+  return list;
+}
+
+// opens a topic's box where it was first taught and brings its card into view
+function showTopicCard(topic: CourseTopic) {
+  const first = topic.appearances[0];
+  if (!first) return;
+  const home = topicGroupKey(first.path);
+  if (focusInput.value.trim()) {
+    focusSearchClosed.delete(home);
+  } else {
+    const keys = new Set(openTopicGroupsNow());
+    keys.add(home);
+    saveOpenTopicGroups([...keys]);
+  }
+  drawFocusTopics();
+  const card = focusList.querySelector<HTMLElement>(`.topic-group[data-group="${CSS.escape(home)}"] .topic-card[data-topic="${CSS.escape(topic.key)}"]`);
+  if (!card) return;
+  const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  card.scrollIntoView({ block: "center", behavior: still ? "auto" : "smooth" });
+  card.focus({ preventScroll: true });
+  card.classList.remove("flash");
+  void card.offsetWidth;
+  card.classList.add("flash");
+  setTimeout(() => card.classList.remove("flash"), 1600);
+}
+
+// what's open right now, from the page
+function openTopicGroupsNow() {
+  return [...focusList.querySelectorAll<HTMLElement>(".topic-group-head[aria-expanded='true']")].map((head) => head.dataset.group ?? "");
 }
 
 function recordedAt(path: string) {
@@ -8243,6 +10064,9 @@ function topicCard(topic: CourseTopic) {
   const card = document.createElement("article");
   card.className = "topic-card";
   card.classList.toggle("starred", topic.starred);
+  card.dataset.topic = topic.key;
+  // so "Back from earlier" can bring the keyboard here
+  card.tabIndex = -1;
 
   const head = document.createElement("div");
   head.className = "topic-head";
@@ -8336,23 +10160,540 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
-function answerAssistant(query: string) {
-  const text = query.trim();
-  if (!text) {
-    assistantAnswer.hidden = true;
-    return;
+// --- what you asked: Lecture works it out from your words, on the spot, with no AI model (so
+// it's instant and never wrong about which lecture). it only does what the app can already do,
+// shows its plan first, and asks twice before anything goes to the Trash ---
+
+type AskPlan =
+  | { kind: "move"; lectures: LectureSummary[]; to: Place }
+  | { kind: "move-where"; lectures: LectureSummary[]; choices: Place[]; asked: string }
+  | { kind: "delete"; lectures: LectureSummary[] }
+  | { kind: "test"; lecture: LectureSummary | null; course: string | null }
+  | { kind: "review"; course: string | null }
+  | { kind: "study"; lecture: LectureSummary }
+  | { kind: "open"; lecture: LectureSummary }
+  | { kind: "focus"; topic: string }
+  | { kind: "find"; query: string }
+  // "check the flashcard on my screen", "is this right?"
+  | { kind: "check" }
+  | { kind: "unsure"; words: string };
+
+const MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
+// words that say "lectures" without saying which
+const FILLER = new Set(["my", "the", "all", "of", "lecture", "lectures", "class", "classes", "recording", "recordings", "video", "videos", "ones", "one", "every", "each", "please", "from", "in"]);
+
+function plainWords(text: string) {
+  return text.toLowerCase().replace(/[“”"'’]/g, "").replace(/\s+/g, " ").trim();
+}
+
+// the start of a month you named, the last time it came around (October in December is this
+// year's, October in March is last year's)
+function monthStart(name: string) {
+  const month = MONTHS.findIndex((full) => full.startsWith(name.slice(0, 3)));
+  if (month < 0) return null;
+  const now = new Date();
+  const year = month > now.getMonth() ? now.getFullYear() - 1 : now.getFullYear();
+  return new Date(year, month, 1);
+}
+
+// the course, unit or section you named, longest name first so "Unit 7" beats "7"
+function placesNamed(words: string) {
+  const found: Place[] = [];
+  const sorted = [...places].sort((a, b) => b.name.length - a.name.length);
+  let left = ` ${words} `;
+  for (const place of sorted) {
+    const name = plainWords(place.name);
+    if (!name) continue;
+    const at = left.indexOf(` ${name} `);
+    if (at < 0) continue;
+    found.push(place);
+    left = `${left.slice(0, at)} ${left.slice(at + name.length + 2)}`;
   }
-  // searching works now, through the search box in the sidebar
-  const search = makeButton(`Search your lectures for “${text}”`, "assistant-search", () => {
+  return { found, left: left.trim() };
+}
+
+function inPlace(lecture: LectureSummary, place: Place) {
+  return lecture.folder === place.path || (lecture.folder ?? "").startsWith(`${place.path}/`);
+}
+
+// which lectures "my 7.4 lectures", "lectures from before October", "untitled ones" means.
+// null when it doesn't say which (so nothing happens to all of them by accident)
+function lecturesMeant(which: string): LectureSummary[] | null {
+  let words = plainWords(which);
+  let chosen = [...allLectures];
+  let said = false;
+  const dates = words.match(/\b(before|until|older than|after|since|in|from|during)\s+([a-z]+)\b/);
+  const month = dates ? monthStart(dates[2]) : null;
+  if (dates && month) {
+    const start = month.getTime() / 1000;
+    const end = new Date(month.getFullYear(), month.getMonth() + 1, 1).getTime() / 1000;
+    const how = dates[1];
+    chosen = chosen.filter((lecture) => {
+      if (how === "before" || how === "until" || how === "older than") return lecture.recorded_at < start;
+      if (how === "after") return lecture.recorded_at >= end;
+      if (how === "since") return lecture.recorded_at >= start;
+      return lecture.recorded_at >= start && lecture.recorded_at < end;
+    });
+    words = words.replace(dates[0], " ");
+    said = true;
+  }
+  const day = 86_400;
+  const now = Date.now() / 1000;
+  const recent: [RegExp, number][] = [[/\btoday\b/, day], [/\bthis week\b|\blast 7 days\b/, 7 * day], [/\blast week\b|\bpast (?:2|two) weeks\b/, 14 * day]];
+  for (const [pattern, within] of recent) {
+    if (!pattern.test(words)) continue;
+    chosen = chosen.filter((lecture) => now - lecture.recorded_at <= within);
+    words = words.replace(pattern, " ");
+    said = true;
+  }
+  if (/\buntitled\b|\bwithout a name\b|\bunnamed\b/.test(words)) {
+    chosen = chosen.filter((lecture) => !lecture.title);
+    words = words.replace(/\buntitled\b|\bwithout a name\b|\bunnamed\b/, " ");
+    said = true;
+  }
+  const named = placesNamed(words.replace(/\s+/g, " ").trim());
+  if (named.found.length > 0) {
+    chosen = chosen.filter((lecture) => named.found.some((place) => inPlace(lecture, place)));
+    words = named.left;
+    said = true;
+  }
+  const rest = words
+    .split(" ")
+    .filter((word) => word && !FILLER.has(word))
+    .join(" ");
+  if (rest) {
+    // what's left is part of a lecture's name, like "6.1.v2"
+    const byName = chosen.filter((lecture) => plainWords(lectureName(lecture)).includes(rest));
+    if (byName.length === 0 && !said) return [];
+    if (byName.length > 0) chosen = byName;
+    said = true;
+  }
+  if (!said && !/\b(all|everything|every)\b/.test(plainWords(which))) return null;
+  return chosen;
+}
+
+function lectureNamed(words: string) {
+  const wanted = plainWords(words).replace(/^(the|my)\s+/, "").replace(/\s+(lecture|class|recording)$/, "");
+  if (!wanted) return null;
+  return allLectures.find((lecture) => plainWords(lectureName(lecture)) === wanted) ?? allLectures.find((lecture) => plainWords(lectureName(lecture)).includes(wanted)) ?? null;
+}
+
+function courseNamed(words: string) {
+  const { found } = placesNamed(plainWords(words));
+  return found.find((place) => place.course)?.path ?? found[0]?.path.split("/")[0] ?? null;
+}
+
+function understand(asked: string): AskPlan {
+  const text = asked.trim().replace(/[.?!]+$/, "");
+  const lower = plainWords(text);
+  let match: RegExpMatchArray | null;
+
+  // checking what's on the screen: "check this card", "can you check the flashcard on my
+  // screen", "is this answer right". not "check my 7.4 lectures"
+  const asksToCheck =
+    /^(?:hey |ok |so )?(?:can you |could you |would you |please |pls |can u )?(?:check|verify|double[ -]?check|fact[ -]?check)\b/.test(lower) ||
+    /\b(?:is|are) (?:this|that|it|these|the answer|this answer|that answer|the card|this card|this flashcard|the flashcard|this question|the question)(?: \w+){0,3} (?:right|correct|wrong|true|accurate|legit|ok|okay)\b/.test(lower);
+  if (asksToCheck && !/\b(lectures?|folders?|courses?|recordings?|notes)\b/.test(lower)) return { kind: "check" };
+
+  if ((match = text.match(/^(?:please\s+)?(?:put|move|file|drag)\s+(.+?)\s+(?:in|into|to|under|inside)\s+(.+)$/i))) {
+    const lectures = lecturesMeant(match[1]);
+    if (!lectures) return { kind: "unsure", words: "Which lectures? Try “put my 7.4 lectures in Unit 7”." };
+    const target = plainWords(match[2]).replace(/^(the|my)\s+/, "").replace(/\s+folder$/, "");
+    const choices = places.filter((place) => plainWords(place.name) === target || plainWords(place.path) === target);
+    if (choices.length === 0) return { kind: "unsure", words: `There's no course or folder called “${match[2]}”. Make it with New folder first, then ask again.` };
+    // two Unit 7s in different courses: the one in the same course as the lectures
+    const sameCourse = choices.filter((place) => lectures.every((lecture) => (lecture.folder ?? "").split("/")[0] === place.path.split("/")[0]));
+    const picked = sameCourse.length === 1 ? sameCourse : choices;
+    if (picked.length > 1) return { kind: "move-where", lectures, choices: picked, asked: match[2] };
+    return { kind: "move", lectures, to: picked[0] };
+  }
+  if ((match = text.match(/^(?:please\s+)?(?:delete|remove|trash|get rid of|throw out|throw away)\s+(.+)$/i))) {
+    const lectures = lecturesMeant(match[1]);
+    if (!lectures) return { kind: "unsure", words: "Which lectures? Try “delete lectures from before October”." };
+    return { kind: "delete", lectures };
+  }
+  if ((match = lower.match(/practice (?:test|exam|quiz)(?:\s+(?:for|on|about|from|over)\s+(.+))?/))) {
+    const about = match[1] ?? "";
+    const lecture = about ? lectureNamed(about) : null;
+    return { kind: "test", lecture, course: lecture ? null : courseNamed(about) };
+  }
+  if (/\b(review|quiz me|flashcards|cards)\b/.test(lower) && !/\b(what|when|where|why|how)\b/.test(lower)) {
+    const study = lower.match(/^(?:study|flip through|go over)\s+(.+?)(?:\s+(?:flash)?cards)?$/);
+    const lecture = study ? lectureNamed(study[1]) : null;
+    if (lecture) return { kind: "study", lecture };
+    return { kind: "review", course: courseNamed(lower) };
+  }
+  if ((match = lower.match(/^(?:i (?:struggle|am struggling|need help) with|focus on|help me with|im stuck on|i'm stuck on)\s+(.+)$/))) {
+    return { kind: "focus", topic: match[1] };
+  }
+  if ((match = lower.match(/^(?:open|play|show me|show|go to)\s+(.+)$/))) {
+    const lecture = lectureNamed(match[1]);
+    if (lecture) return { kind: "open", lecture };
+  }
+  if ((match = lower.match(/^(?:what|when|where)\s+did\s+(?:he|she|they|the professor|my professor|the prof|prof)\s+(?:say|said|talk|mention|cover|go over)(?:\s+(?:about|on))?\s+(.+)$/))) {
+    return { kind: "find", query: match[1].replace(/^(the|a|an)\s+/, "") };
+  }
+  if ((match = lower.match(/^(?:find|search for|search|look for|where is)\s+(.+)$/))) return { kind: "find", query: match[1] };
+  // anything else is searched for, the way ⌘K always worked
+  return { kind: "find", query: text };
+}
+
+function askList(lectures: LectureSummary[]) {
+  const list = document.createElement("ul");
+  list.className = "ask-list";
+  for (const lecture of lectures.slice(0, 6)) list.append(makeText("li", "", `${lectureName(lecture)} · ${shortDate(lecture)}`));
+  if (lectures.length > 6) list.append(makeText("li", "ask-more", `and ${lectures.length - 6} more`));
+  return list;
+}
+
+function showAnswer(...parts: Node[]) {
+  assistantAnswer.replaceChildren(...parts);
+  assistantAnswer.hidden = false;
+}
+
+function askLines(title: string, more?: string) {
+  const parts: Node[] = [makeText("p", "ask-title", title)];
+  if (more) parts.push(makeText("p", "assistant-later", more));
+  return parts;
+}
+
+function searchButton(text: string) {
+  return makeButton(`Search your lectures for “${text}”`, "assistant-search", () => {
     assistant.close();
     if (layout.classList.contains("collapsed")) setSidebarHidden(false);
     searchInput.value = text;
     searchInput.dispatchEvent(new Event("input"));
     searchInput.focus();
   });
-  const later = makeText("p", "assistant-later", "Asking Lecture to do things for you, like moving lectures or making a test, comes in 1.1. Nothing was changed.");
-  assistantAnswer.replaceChildren(search, later);
-  assistantAnswer.hidden = false;
+}
+
+function answerAssistant(query: string) {
+  const text = query.trim();
+  if (!text) {
+    assistantAnswer.hidden = true;
+    return;
+  }
+  const plan = understand(text);
+  // asking Lecture to do things is Pro. searching has always been for everyone
+  if (!proNames && plan.kind !== "find" && plan.kind !== "open") {
+    showAnswer(
+      searchButton(text),
+      makeText("p", "assistant-later", "Asking Lecture to move, delete or study things for you comes with Lecture Pro. Nothing was changed."),
+      makeButton("See what Pro adds", "study-button", () => {
+        assistant.close();
+        openPro();
+      }),
+    );
+    return;
+  }
+  showPlan(plan, text);
+}
+
+function showPlan(plan: AskPlan, text: string) {
+  const cancel = () => makeButton("Cancel", "study-button", () => assistant.close());
+  const buttons = (...items: HTMLElement[]) => {
+    const row = document.createElement("div");
+    row.className = "ask-buttons";
+    row.append(...items);
+    return row;
+  };
+  switch (plan.kind) {
+    case "unsure":
+      return showAnswer(...askLines(plan.words), searchButton(text));
+    case "find":
+      return showFind(plan.query);
+    case "check":
+      return showCheck();
+    case "open":
+      return showAnswer(
+        ...askLines(`Open ${lectureName(plan.lecture)}`),
+        buttons(makeButton("Open it", "study-button primary", () => {
+          assistant.close();
+          openFromList(plan.lecture.path);
+        }), cancel()),
+      );
+    case "study":
+      return showAnswer(
+        ...askLines(`Study the flashcards from ${lectureName(plan.lecture)}`),
+        buttons(makeButton("Study them", "study-button primary", () => {
+          assistant.close();
+          setPage("cards");
+          studyDeck(plan.lecture);
+        }), cancel()),
+      );
+    case "review": {
+      const course = plan.course ? places.find((place) => place.path === plan.course)?.name : null;
+      return showAnswer(
+        ...askLines(course ? `Review today's flashcards from ${course}` : "Review today's flashcards", "The ones you miss come back sooner."),
+        buttons(makeButton("Start reviewing", "study-button primary", () => {
+          assistant.close();
+          deckCourse = plan.course ?? "";
+          setPage("cards");
+          startReview();
+        }), cancel()),
+      );
+    }
+    case "test": {
+      const about = plan.lecture ? lectureName(plan.lecture) : plan.course ? places.find((place) => place.path === plan.course)?.name ?? plan.course : "your next exam";
+      return showAnswer(
+        ...askLines(`Make a practice test on ${about}`, "You'll pick how many questions and which kinds before it starts."),
+        buttons(makeButton("Set it up", "study-button primary", () => {
+          assistant.close();
+          if (plan.lecture) return openTests("one", plan.lecture.path);
+          if (plan.course) testCourse = plan.course;
+          openTests("exam");
+        }), cancel()),
+      );
+    }
+    case "focus":
+      return showAnswer(
+        ...askLines(`Find “${plan.topic}” in your Focus topics`, "Star it there and practice tests ask about it first."),
+        buttons(makeButton("Show me", "study-button primary", () => {
+          assistant.close();
+          setPage("focus");
+          focusInput.value = plan.topic;
+          focusInput.dispatchEvent(new Event("input"));
+        }), cancel()),
+      );
+    case "move-where":
+      return showAnswer(
+        ...askLines(`There's more than one “${plan.asked}”. Which one?`),
+        askList(plan.lectures),
+        buttons(...plan.choices.map((place) => makeButton(placeLabel(place.path), "study-button", () => showPlan({ kind: "move", lectures: plan.lectures, to: place }, text))), cancel()),
+      );
+    case "move": {
+      const moving = plan.lectures.filter((lecture) => lecture.folder !== plan.to.path);
+      if (moving.length === 0) {
+        return showAnswer(...askLines(plan.lectures.length === 0 ? "No lectures match that." : `${plan.lectures.length === 1 ? "It's" : "They're all"} already in ${placeLabel(plan.to.path)}.`));
+      }
+      return showAnswer(
+        ...askLines(`Move ${countOf(moving.length, "lecture")} to ${placeLabel(plan.to.path)}`),
+        askList(moving),
+        buttons(makeButton(moving.length === 1 ? "Move it" : "Move them", "study-button primary", () => doMove(moving, plan.to)), cancel()),
+      );
+    }
+    case "delete": {
+      if (plan.lectures.length === 0) return showAnswer(...askLines("No lectures match that, so nothing was deleted."));
+      const first = makeButton(`Move ${countOf(plan.lectures.length, "lecture")} to the Trash`, "study-button danger", () => {
+        // the second press is the one that does it
+        showAnswer(
+          ...askLines(
+            plan.lectures.length === 1
+              ? "Sure? This lecture goes to the Trash, with its notes and flashcards."
+              : `Sure? All ${plan.lectures.length} go to the Trash, with their notes and flashcards.`,
+            plan.lectures.length === 1
+              ? "You can put the recording back from the Trash in Finder, but its notes and flashcards would need making again."
+              : "You can put the recordings back from the Trash in Finder, but their notes and flashcards would need making again.",
+          ),
+          askList(plan.lectures),
+          buttons(makeButton("Yes, move them to the Trash", "study-button danger", () => doDelete(plan.lectures)), cancel()),
+        );
+      });
+      return showAnswer(...askLines(`Delete ${countOf(plan.lectures.length, "lecture")}`), askList(plan.lectures), buttons(first, cancel()));
+    }
+  }
+}
+
+// the card or question on the screen right now, for ⌘K. "unanswered": a test question you
+// haven't answered (checking it would give the answer away)
+function onScreen(): CheckTarget | "unanswered" | null {
+  if (page === "cards" && reviewing && reviewRun && reviewRun.at < reviewRun.cards.length) {
+    const card = reviewRun.cards[reviewRun.at];
+    return { kind: "card", path: card.path, card };
+  }
+  if (page === "cards" && studying && studyMode === "flip" && deck && currentPath && deck[cardNumber]) {
+    return { kind: "card", path: currentPath, card: deck[cardNumber] };
+  }
+  if (page === "tests" && testRun && !showingResults) {
+    const index = testRun.at;
+    if (!testRun.answers[index].checked) return "unanswered";
+    return { kind: "question", path: testRun.questions[index].path, question: testRun.questions[index] };
+  }
+  if (view === "cards" && currentPath && railCardOpen && deck?.includes(railCardOpen)) {
+    return { kind: "card", path: currentPath, card: railCardOpen };
+  }
+  return null;
+}
+
+function showCheck() {
+  const target = onScreen();
+  if (target === "unanswered") {
+    return showAnswer(...askLines("Answer this question first, then ask me to check it.", "Checking it shows the answer, so it waits until you've had a go."));
+  }
+  if (!target) {
+    return showAnswer(
+      ...askLines("Open a flashcard or a practice question first.", "Then ask me to check it, and I'll work it out again on my own and compare it with the answer."),
+    );
+  }
+  const asked = target.kind === "card" ? target.card.front : target.question.question;
+  const what = target.kind === "card" ? "card" : "question";
+  const title = makeText("p", "ask-title", `Checking the ${what}: `);
+  title.append(...cardText(asked));
+  const status = makeText("p", "assistant-later", "Working it out again on its own, then comparing it with the answer…");
+  showAnswer(title, status);
+  startCheck(target, (state) => {
+    if (!assistant.open || !status.isConnected) return;
+    if (state.state === "checking") {
+      status.textContent = state.when === "now" ? "Working it out again on its own, then comparing it with the answer…" : `${(waitingFor[state.when] ?? "Will check it soon").replace("suggest a name", "check it")}.`;
+    } else if (state.state === "waiting") {
+      status.textContent = `${(waitingFor[state.why] ?? "Will check it soon").replace("suggest a name", "check it")}.`;
+    } else if (state.state === "failed") {
+      status.textContent = state.why;
+    } else {
+      showAnswer(...checkAnswerParts(target, state.verdict));
+    }
+  });
+}
+
+// how a check came out, in words, for ⌘K
+function checkAnswerParts(target: CheckTarget, verdict: CheckVerdict): Node[] {
+  const what = target.kind === "card" ? "card" : "question";
+  const parts: Node[] = [];
+  const line = (className: string, ...nodes: (Node | string)[]) => {
+    const paragraph = document.createElement("p");
+    paragraph.className = className;
+    paragraph.append(...nodes);
+    parts.push(paragraph);
+  };
+  if (verdict.wrong) {
+    line("ask-title", `This ${what} looks wrong, and I couldn't find the right answer.`);
+    if (verdict.note) line("assistant-later", ...noteText(verdict.note));
+    line("assistant-later", "It's marked so you know to double-check it. Hearing that part of class can help.");
+  } else if (verdict.answer && !verdict.was && verdict.question) {
+    // only the question had a misheard word
+    line("ask-title", `The answer is right, but the ${what} had a misheard word, so I fixed it.`);
+    line("check-said", "It said: ", ...cardText(verdict.asked ?? ""));
+    line("check-right", "Now it says: ", ...cardText(verdict.question));
+    if (verdict.note) line("assistant-later", ...noteText(verdict.note));
+  } else if (verdict.answer && verdict.was) {
+    line("ask-title", `The answer was wrong, so I fixed the ${what}.`);
+    line("check-said", "The class said: ", ...cardText(verdict.was));
+    line("check-right", "The right answer: ", ...cardText(verdict.answer));
+    if (verdict.question) line("check-said", "The question had a misheard word too, so it now says ", ...cardText(verdict.question));
+    if (verdict.note) line("assistant-later", ...noteText(verdict.note));
+    const fixedAnswer = verdict.answer;
+    const fixedTarget: CheckTarget =
+      target.kind === "card"
+        ? { kind: "card", path: target.path, card: { ...target.card, front: verdict.question ?? target.card.front, back: fixedAnswer, checked: checkedFrom(verdict) } }
+        : { kind: "question", path: target.path, question: { ...target.question, question: verdict.question ?? target.question.question, answer: fixedAnswer, checked: checkedFrom(verdict) } };
+    const keep = makeButton("Keep the class's answer", "study-button", async () => {
+      keep.disabled = true;
+      if (await keepClassAnswer(fixedTarget)) showAnswer(...askLines("Put the class's answer back.", "The checker leaves it alone from now on."));
+      else keep.disabled = false;
+    });
+    const row = document.createElement("div");
+    row.className = "ask-buttons";
+    row.append(makeButton("Done", "study-button primary", () => assistant.close()), keep);
+    parts.push(row);
+  } else if (verdict.unsure) {
+    line("ask-title", `I couldn't settle this ${what} either way.`);
+    if (verdict.note) line("assistant-later", ...noteText(verdict.note));
+    if (verdict.thought) line("assistant-later", "Working it out on my own, I got ", ...cardText(verdict.thought));
+  } else {
+    line("ask-title", `This ${what} is right.`);
+    line("assistant-later", ...noteText(verdict.note || "Worked out again on its own, it came to the same answer."));
+  }
+  return parts;
+}
+
+async function showFind(query: string) {
+  showAnswer(searchButton(query));
+  let hits: SearchHit[] = [];
+  try {
+    hits = (await invoke<SearchHit[] | null>("search_lectures", { query })) ?? [];
+  } catch {
+    return;
+  }
+  if (!assistant.open || hits.length === 0) {
+    if (assistant.open) showAnswer(...askLines(`Nothing was said about “${query}” in your lectures.`));
+    return;
+  }
+  const list = document.createElement("div");
+  list.className = "ask-hits";
+  for (const hit of hits.slice(0, 5)) {
+    const lecture = allLectures.find((other) => other.path === hit.path);
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "ask-hit";
+    button.append(makeText("span", "ask-hit-where", `${lecture ? lectureName(lecture) : "A lecture"} at ${formatTime(hit.start_ms)}`), makeText("span", "ask-hit-text", hit.text));
+    button.addEventListener("click", () => {
+      assistant.close();
+      hearMoment(hit.path, Math.floor(hit.start_ms / 1000));
+    });
+    list.append(button);
+  }
+  showAnswer(...askLines(`Where “${query}” came up`), list, searchButton(query));
+}
+
+async function doMove(lectures: LectureSummary[], to: Place) {
+  const back = new Map<string, string | null>();
+  let moved = 0;
+  let later = 0;
+  const failed: string[] = [];
+  for (const lecture of lectures) {
+    // still transcribing: it moves when it's done
+    if (moveWhenDone(lecture.path, to.path)) {
+      later++;
+      continue;
+    }
+    try {
+      const newPath = await invoke<string>("move_lecture", { path: lecture.path, folder: to.path });
+      back.set(newPath, lecture.folder);
+      if (currentPath === lecture.path) await openLecture(newPath);
+      moved++;
+    } catch (error) {
+      failed.push(`${lectureName(lecture)}: ${error}`);
+    }
+  }
+  closedFolders.delete(to.path);
+  saveClosedFolders();
+  await refreshLectureList();
+  const parts = askLines(
+    `Moved ${countOf(moved, "lecture")} to ${placeLabel(to.path)}.`,
+    [later > 0 ? `${countOf(later, "more")} will move when ${later === 1 ? "it's" : "they're"} done transcribing.` : "", ...failed].filter(Boolean).join(" ") || undefined,
+  );
+  if (back.size > 0) {
+    parts.push(
+      makeButton("Undo", "study-button", async () => {
+        for (const [path, folder] of back) {
+          try {
+            const original = await invoke<string>("move_lecture", { path, folder });
+            if (currentPath === path) await openLecture(original);
+          } catch {
+            // one that moved again since stays where it is
+          }
+        }
+        await refreshLectureList();
+        showAnswer(...askLines(back.size === 1 ? "Put back where it was." : "Put back where they were."));
+      }),
+    );
+  }
+  showAnswer(...parts);
+}
+
+async function doDelete(lectures: LectureSummary[]) {
+  let deleted = 0;
+  const skipped: string[] = [];
+  for (const lecture of lectures) {
+    if (busyLectures.has(lecture.path)) {
+      skipped.push(lectureName(lecture));
+      continue;
+    }
+    try {
+      await invoke("delete_lecture", { path: lecture.path });
+      if (currentPath === lecture.path) forgetOpenLecture();
+      deleted++;
+    } catch (error) {
+      skipped.push(`${lectureName(lecture)} (${error})`);
+    }
+  }
+  await refreshLectureList();
+  showAnswer(
+    ...askLines(
+      `Moved ${countOf(deleted, "lecture")} to the Trash. You can put ${deleted === 1 ? "it" : "them"} back from the Trash in Finder.`,
+      skipped.length > 0 ? `Left alone, still transcribing or couldn't be moved: ${skipped.join(", ")}.` : undefined,
+    ),
+  );
 }
 
 document.querySelector<HTMLFormElement>("#assistant-form")!.addEventListener("submit", (event) => {
@@ -8373,33 +10714,239 @@ assistant.addEventListener("click", (event) => {
   if (event.target === assistant) assistant.close();
 });
 
-// --- sharing a deck (coming soon) ---
+// --- sharing a deck: a page anyone can open (one .html file with the cards and the notes,
+// for AirDrop, Messages or email), or a file for a classmate's Lecture (coming). the
+// recording and the transcript never go, it's your professor's lecture ---
 
 const shareDialog = document.querySelector<HTMLDialogElement>("#share-dialog")!;
+const shareCardsBox = document.querySelector<HTMLInputElement>("#share-cards")!;
+const shareNotesBox = document.querySelector<HTMLInputElement>("#share-notes")!;
+const shareGo = document.querySelector<HTMLButtonElement>("#share-go")!;
+const shareSoon = document.querySelector<HTMLElement>("#share-soon")!;
+let sharing: { path: string; title: string; where: string; cards: Card[]; notes: string | null } | null = null;
 
 function openShare() {
   const lecture = allLectures.find((other) => other.path === currentPath);
   if (!lecture || !deck) return;
-  document.querySelector("#share-title")!.textContent = lectureName(lecture);
-  document.querySelector("#share-cards-label")!.textContent = deck.length === 1 ? "1 flashcard" : `${deck.length} flashcards`;
   const course = lecture.folder?.split("/")[0];
+  // the notes in the style you're reading, or the other one if that's all there is
+  const notes = notesFor(noteStyle) ?? notesFor(noteStyle === "short" ? "step-by-step" : "short");
+  sharing = { path: lecture.path, title: lectureName(lecture), where: course ?? "", cards: [...deck], notes };
+  document.querySelector("#share-title")!.textContent = sharing.title;
+  document.querySelector("#share-cards-label")!.textContent = deck.length === 1 ? "1 flashcard" : `${deck.length} flashcards`;
+  shareNotesBox.disabled = !notes;
+  shareNotesBox.checked = Boolean(notes);
+  document.querySelector("#share-notes-label")!.textContent = notes ? "Notes" : "Notes (none written yet)";
+  shareCardsBox.checked = true;
   document.querySelector("#share-preview-where")!.textContent = `${course ? `${course} · ` : ""}${deck.length === 1 ? "1 flashcard" : `${deck.length} flashcards`}`;
-  document.querySelector("#share-preview-title")!.textContent = lectureName(lecture);
-  document.querySelector("#share-preview-question")!.replaceChildren(...noteText(deck[0].front));
+  document.querySelector("#share-preview-title")!.textContent = sharing.title;
+  document.querySelector("#share-preview-question")!.replaceChildren(...cardText(deck[0].front));
   document.querySelector("#share-preview-count")!.textContent = `Tap to flip · 1 of ${deck.length}`;
+  pickShareHow(0);
   shareDialog.querySelector(".dialog-note")?.remove();
   shareDialog.showModal();
 }
 
 const shareHow = [...document.querySelectorAll<HTMLButtonElement>(".share-how button")];
-for (const button of shareHow) {
-  button.addEventListener("click", () => {
-    for (const other of shareHow) other.setAttribute("aria-checked", String(other === button));
-    document.querySelector("#share-go")!.textContent = button === shareHow[0] ? "Copy link" : "Save the file";
-  });
+
+function pickShareHow(index: number) {
+  shareHow.forEach((button, at) => button.setAttribute("aria-checked", String(at === index)));
+  shareGo.textContent = index === 0 ? "Save the page" : "Save the file";
+  shareSoon.hidden = index === 0;
+  shareDialog.querySelector(".dialog-note")?.remove();
 }
 
-document.querySelector("#share-go")!.addEventListener("click", () => dialogNote(shareDialog, "Not ready yet, coming soon"));
+shareHow.forEach((button, index) => button.addEventListener("click", () => pickShareHow(index)));
+
+// the times in notes and on cards play the recording, which doesn't go along
+function withoutTimes(nodes: Node[]) {
+  for (const node of nodes) {
+    if (node instanceof Element) for (const time of node.querySelectorAll(".notes-time")) time.remove();
+  }
+  return nodes.filter((node) => !(node instanceof Element && node.classList.contains("notes-time")));
+}
+
+// one page, everything in it, that works offline in any browser. built as a document (not by
+// gluing strings), so what's in a card can't turn into code
+function sharedPage(title: string, where: string, cards: Card[], notes: string | null) {
+  const page = document.implementation.createHTMLDocument(title);
+  const head = page.head;
+  const meta = (attributes: Record<string, string>) => {
+    const tag = page.createElement("meta");
+    for (const [name, value] of Object.entries(attributes)) tag.setAttribute(name, value);
+    head.append(tag);
+  };
+  meta({ charset: "utf-8" });
+  meta({ name: "viewport", content: "width=device-width, initial-scale=1" });
+  meta({ name: "color-scheme", content: "light dark" });
+  const style = page.createElement("style");
+  style.textContent = SHARED_PAGE_STYLE;
+  head.append(style);
+
+  const body = page.body;
+  const main = page.createElement("main");
+  const top = page.createElement("header");
+  if (where) top.append(Object.assign(page.createElement("p"), { className: "where", textContent: where }));
+  top.append(Object.assign(page.createElement("h1"), { textContent: title }));
+  main.append(top);
+
+  if (cards.length > 0) {
+    const section = page.createElement("section");
+    section.className = "deck";
+    const bar = page.createElement("div");
+    bar.className = "bar";
+    bar.append(
+      Object.assign(page.createElement("h2"), { textContent: "Flashcards" }),
+      Object.assign(page.createElement("span"), { id: "count" }),
+      Object.assign(page.createElement("button"), { id: "all", type: "button", textContent: "See them all" }),
+    );
+    section.append(bar);
+    const list = page.createElement("div");
+    list.className = "cards";
+    for (const card of cards) {
+      const item = page.createElement("button");
+      item.type = "button";
+      item.className = "card";
+      const front = page.createElement("span");
+      front.className = "front";
+      front.append(Object.assign(page.createElement("small"), { textContent: "Question" }), ...withoutTimes(cardText(card.front)).map((node) => page.importNode(node, true)));
+      const back = page.createElement("span");
+      back.className = "back";
+      back.append(Object.assign(page.createElement("small"), { textContent: "Answer" }), ...withoutTimes(cardText(card.back)).map((node) => page.importNode(node, true)));
+      item.append(front, back);
+      list.append(item);
+    }
+    section.append(list);
+    const nav = page.createElement("div");
+    nav.className = "nav";
+    nav.append(
+      Object.assign(page.createElement("button"), { id: "back", type: "button", textContent: "← Back" }),
+      Object.assign(page.createElement("button"), { id: "flip", type: "button", textContent: "Flip" }),
+      Object.assign(page.createElement("button"), { id: "next", type: "button", textContent: "Next →" }),
+    );
+    section.append(nav);
+    main.append(section);
+  }
+
+  if (notes) {
+    const section = page.createElement("section");
+    section.className = "notes";
+    section.append(Object.assign(page.createElement("h2"), { textContent: "Notes" }));
+    for (const part of withoutTimes(buildNotes(notes))) section.append(page.importNode(part, true));
+    main.append(section);
+  }
+
+  const footer = page.createElement("footer");
+  const link = page.createElement("a");
+  link.href = "https://emberlinesoftworks.com";
+  link.textContent = "Lecture";
+  footer.append("Made with ", link, ". Record class, get cards like these. Made by AI from the lecture, so it can get things wrong.");
+  main.append(footer);
+  body.append(main);
+  if (cards.length > 0) {
+    const script = page.createElement("script");
+    script.textContent = SHARED_PAGE_SCRIPT;
+    body.append(script);
+  }
+  return `<!DOCTYPE html>\n${page.documentElement.outerHTML}`;
+}
+
+// what the shared page looks like: Lecture's colors, light or dark like the phone it's on
+const SHARED_PAGE_STYLE = `
+:root { --bg: #f6f7fa; --card: #ffffff; --line: #dde1ea; --text: #161a22; --muted: #5d6474; --accent: #c4501a; }
+@media (prefers-color-scheme: dark) { :root { --bg: #11141b; --card: #1a1e28; --line: #2c3241; --text: #eef0f5; --muted: #9aa2b4; --accent: #f07a3c; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+main { max-width: 720px; margin: 0 auto; padding: 32px 20px 48px; }
+.where { margin: 0 0 4px; color: var(--accent); font-weight: 700; font-size: 14px; }
+h1 { margin: 0 0 24px; font-size: 28px; line-height: 1.2; }
+h2 { margin: 0; font-size: 18px; }
+.bar { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+#count { color: var(--muted); font-size: 14px; margin-right: auto; }
+button { font: inherit; color: inherit; }
+#all, .nav button { padding: 8px 16px; border: 1px solid var(--line); border-radius: 999px; background: var(--card); cursor: pointer; }
+.nav { display: flex; justify-content: center; gap: 10px; margin-top: 14px; }
+.nav button:disabled { opacity: 0.4; cursor: default; }
+#flip { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 700; }
+.card { display: block; width: 100%; min-height: 220px; padding: 28px 24px; border: 1px solid var(--line); border-radius: 20px; background: var(--card); text-align: center; font-size: 22px; line-height: 1.4; cursor: pointer; }
+.card small { display: block; margin-bottom: 12px; color: var(--accent); font-size: 13px; font-weight: 700; }
+.card[hidden], .card .back, .card.flipped .front { display: none; }
+.card.flipped .back { display: block; }
+body.all .card { display: block !important; min-height: 0; margin-bottom: 12px; text-align: left; font-size: 17px; }
+body.all .card .front, body.all .card .back { display: block; }
+body.all .card .back { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+body.all .nav { display: none; }
+.notes { margin-top: 40px; }
+.notes h2 { margin-bottom: 8px; }
+.notes ul { padding-left: 22px; }
+.notes li { margin: 6px 0; }
+.math-glue { white-space: nowrap; }
+.card-math { display: block; }
+footer { margin-top: 48px; padding-top: 16px; border-top: 1px solid var(--line); color: var(--muted); font-size: 13px; }
+footer a { color: var(--accent); font-weight: 700; }
+`;
+
+// one card at a time: tap or Space to flip, arrows to move. See them all lists every card
+const SHARED_PAGE_SCRIPT = `
+const cards = [...document.querySelectorAll(".card")];
+const count = document.getElementById("count");
+const back = document.getElementById("back");
+const next = document.getElementById("next");
+const all = document.getElementById("all");
+let at = 0;
+function show() {
+  const listing = document.body.classList.contains("all");
+  cards.forEach((card, index) => { card.hidden = !listing && index !== at; card.classList.remove("flipped"); });
+  count.textContent = listing ? cards.length + " cards" : (at + 1) + " of " + cards.length;
+  back.disabled = at === 0;
+  next.disabled = at === cards.length - 1;
+}
+cards.forEach((card) => card.addEventListener("click", () => { if (!document.body.classList.contains("all")) card.classList.toggle("flipped"); }));
+document.getElementById("flip").addEventListener("click", () => cards[at].classList.toggle("flipped"));
+back.addEventListener("click", () => { if (at > 0) { at--; show(); } });
+next.addEventListener("click", () => { if (at < cards.length - 1) { at++; show(); } });
+all.addEventListener("click", () => { document.body.classList.toggle("all"); all.textContent = document.body.classList.contains("all") ? "One at a time" : "See them all"; show(); });
+document.addEventListener("keydown", (event) => {
+  if (document.body.classList.contains("all")) return;
+  if (event.key === "ArrowRight") next.click();
+  else if (event.key === "ArrowLeft") back.click();
+  else if (event.key === " ") { event.preventDefault(); cards[at].classList.toggle("flipped"); }
+});
+show();
+`;
+
+// a file name Finder and every phone are happy with
+function shareFileName(title: string) {
+  const clean = title.replace(/[\\/:*?"<>|\u0000-\u001f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
+  return `${clean || "Lecture"} study page.html`;
+}
+
+shareGo.addEventListener("click", async () => {
+  if (!sharing) return;
+  if (shareHow[1].getAttribute("aria-checked") === "true") {
+    dialogNote(shareDialog, "Opening a deck in a classmate's Lecture isn't ready yet. Save the page instead, it works for anyone.");
+    return;
+  }
+  const cards = shareCardsBox.checked ? sharing.cards : [];
+  const notes = shareNotesBox.checked ? sharing.notes : null;
+  if (cards.length === 0 && !notes) {
+    dialogNote(shareDialog, "Pick the flashcards, the notes or both.");
+    return;
+  }
+  shareGo.disabled = true;
+  try {
+    const html = sharedPage(sharing.title, sharing.where, cards, notes);
+    const saved = await invoke<string | null>("save_shared_page", { name: shareFileName(sharing.title), html });
+    // you closed the Save window: nothing happened
+    if (!saved) return;
+    shareDialog.close();
+    showToast("Saved. Send it by AirDrop, Messages or email, it opens in any browser", 6000);
+  } catch (error) {
+    dialogNote(shareDialog, String(error));
+  } finally {
+    shareGo.disabled = false;
+  }
+});
 document.querySelector("#study-share")!.addEventListener("click", openShare);
 
 // --- Lecture Pro: what it adds and what it costs. buying comes in 1.0 ---

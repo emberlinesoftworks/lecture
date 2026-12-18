@@ -60,6 +60,9 @@ struct Settings {
     // imports and Transcribe again without the cooling breaks (see cooling.rs). off unless you turn it on
     #[serde(default)]
     full_speed: bool,
+    // classes older than two weeks kept as AAC (shrink.rs). off unless you turn it on
+    #[serde(default)]
+    smaller_recordings: bool,
 }
 
 fn settings_path(models_folder: &Path) -> PathBuf {
@@ -92,6 +95,14 @@ pub fn save_full_speed(models_folder: &Path, full_speed: bool) -> Result<(), Str
 
 pub fn full_speed(models_folder: &Path) -> bool {
     load_settings(models_folder).full_speed
+}
+
+pub fn save_smaller_recordings(models_folder: &Path, on: bool) -> Result<(), String> {
+    change_settings(models_folder, |settings| settings.smaller_recordings = on)
+}
+
+pub fn smaller_recordings(models_folder: &Path) -> bool {
+    load_settings(models_folder).smaller_recordings
 }
 
 fn is_downloaded(models_folder: &Path, choice: Choice) -> bool {
