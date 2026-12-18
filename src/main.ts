@@ -10220,6 +10220,10 @@ function inPlace(lecture: LectureSummary, place: Place) {
 // null when it doesn't say which (so nothing happens to all of them by accident)
 function lecturesMeant(which: string): LectureSummary[] | null {
   let words = plainWords(which);
+  if (meansOpenLecture(words)) {
+    const open = lectureOnScreen();
+    return open ? [open] : [];
+  }
   let chosen = [...allLectures];
   let said = false;
   const dates = words.match(/\b(before|until|older than|after|since|in|from|during)\s+([a-z]+)\b/);
@@ -10272,6 +10276,74 @@ function lecturesMeant(which: string): LectureSummary[] | null {
   return chosen;
 }
 
+// "this lecture", "this one", "it": the lecture you're looking at
+function meansOpenLecture(words: string) {
+  return /^(?:this|that|it|the current|current|the open|this current)(?:\s+(?:lecture|one|class|recording|video))?$/.test(plainWords(words));
+}
+
+function lectureOnScreen() {
+  const showing = page === "lectures" && !playback.hidden && coursePage.hidden && setup.hidden;
+  return showing && currentPath ? allLectures.find((lecture) => lecture.path === currentPath) ?? null : null;
+}
+
+// the folder you meant: "Unit 7.1", "my math 172 folder, Unit 7.1", "7.1 in Math 172". by its
+// name, and the folders it's in if you named them. close counts too when nothing's exact:
+// "unit 6.1" finds a folder called 6.1, "math172" finds Math 172
+function placesForTarget(target: string): Place[] {
+  const clean = (words: string) =>
+    plainWords(words)
+      .replace(/^(?:to|in|into)\s+/, "")
+      .replace(/^(?:the|my)\s+/, "")
+      .replace(/\s+(?:folder|course|section)$/, "")
+      .trim();
+  const whole = clean(target);
+  if (!whole) return [];
+  const loose = (name: string) => name.replace(/^(?:unit|section|chapter|ch|module|week)\s*/, "").replace(/\s+/g, "");
+  const named = (name: string, part: string, strict: boolean) => {
+    const plain = plainWords(name);
+    return strict ? plain === part : plain.replace(/\s+/g, "") === part.replace(/\s+/g, "") || loose(plain) === loose(part);
+  };
+  // the whole thing as one name first (a folder can have "in" or a comma in its name), then
+  // split into the folder and the ones it's in: "math 172, unit 7.1" names the folder last,
+  // "6.1 in math 172" first, so both ways round
+  const split = whole.split(/\s*(?:,|›|>|\/|\bin\b|\binside\b|\bunder\b)\s*/).map(clean).filter(Boolean);
+  for (const parts of [[whole], split, [...split].reverse()]) {
+    for (const strict of [true, false]) {
+      const found = places.filter((place) => {
+        const above = place.path.split("/").slice(0, -1);
+        if (!named(place.name, parts[parts.length - 1], strict)) return false;
+        return parts.slice(0, -1).every((part) => above.some((name) => named(name, part, false)));
+      });
+      if (found.length > 0) return found;
+    }
+  }
+  return [];
+}
+
+// "can you move…", "please put…", "i want to delete…": the asking part off, so what's left is
+// what to do
+function withoutAsking(text: string) {
+  let left = text.trim();
+  const front = [
+    /^(?:hey|hi|ok|okay|so|um|yo)\b[,\s]*/i,
+    /^(?:can|could|would|will) (?:you|u)\s+/i,
+    /^(?:please|pls|plz)\b[,\s]*/i,
+    /^i(?:'d| would)? (?:want|need|like) (?:you )?to\s+/i,
+    /^i'?d like (?:you )?to\s+/i,
+  ];
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (const pattern of front) {
+      const next = left.replace(pattern, "");
+      if (next !== left) {
+        left = next;
+        changed = true;
+      }
+    }
+  }
+  return left.replace(/[,\s]+(?:please|pls|for me|thanks|thank you)$/i, "").trim();
+}
+
 function lectureNamed(words: string) {
   const wanted = plainWords(words).replace(/^(the|my)\s+/, "").replace(/\s+(lecture|class|recording)$/, "");
   if (!wanted) return null;
@@ -10284,7 +10356,7 @@ function courseNamed(words: string) {
 }
 
 function understand(asked: string): AskPlan {
-  const text = asked.trim().replace(/[.?!]+$/, "");
+  const text = withoutAsking(asked.trim().replace(/[.?!]+$/, "")).replace(/[.?!]+$/, "");
   const lower = plainWords(text);
   let match: RegExpMatchArray | null;
 
@@ -10295,11 +10367,14 @@ function understand(asked: string): AskPlan {
     /\b(?:is|are) (?:this|that|it|these|the answer|this answer|that answer|the card|this card|this flashcard|the flashcard|this question|the question)(?: \w+){0,3} (?:right|correct|wrong|true|accurate|legit|ok|okay)\b/.test(lower);
   if (asksToCheck && !/\b(lectures?|folders?|courses?|recordings?|notes)\b/.test(lower)) return { kind: "check" };
 
-  if ((match = text.match(/^(?:please\s+)?(?:put|move|file|drag)\s+(.+?)\s+(?:in|into|to|under|inside)\s+(.+)$/i))) {
+  // "to" before "in": "move my lectures in 7.4 to Unit 7" goes to Unit 7
+  if ((match = text.match(/^(?:put|move|file|drag)\s+(.+?)\s+(?:into|to)\s+(.+)$/i) ?? text.match(/^(?:put|move|file|drag)\s+(.+?)\s+(?:under|inside|in)\s+(.+)$/i))) {
+    if (meansOpenLecture(match[1]) && !lectureOnScreen()) {
+      return { kind: "unsure", words: "Open the lecture you want to move first, or say its name, like “move 7.2.V1 to Unit 7.1”." };
+    }
     const lectures = lecturesMeant(match[1]);
     if (!lectures) return { kind: "unsure", words: "Which lectures? Try “put my 7.4 lectures in Unit 7”." };
-    const target = plainWords(match[2]).replace(/^(the|my)\s+/, "").replace(/\s+folder$/, "");
-    const choices = places.filter((place) => plainWords(place.name) === target || plainWords(place.path) === target);
+    const choices = placesForTarget(match[2]);
     if (choices.length === 0) return { kind: "unsure", words: `There's no course or folder called “${match[2]}”. Make it with New folder first, then ask again.` };
     // two Unit 7s in different courses: the one in the same course as the lectures
     const sameCourse = choices.filter((place) => lectures.every((lecture) => (lecture.folder ?? "").split("/")[0] === place.path.split("/")[0]));
@@ -10307,7 +10382,12 @@ function understand(asked: string): AskPlan {
     if (picked.length > 1) return { kind: "move-where", lectures, choices: picked, asked: match[2] };
     return { kind: "move", lectures, to: picked[0] };
   }
-  if ((match = text.match(/^(?:please\s+)?(?:delete|remove|trash|get rid of|throw out|throw away)\s+(.+)$/i))) {
+  // "move this lecture" with nowhere to go
+  if (/^(?:put|move|file|drag)\b/i.test(text)) return { kind: "unsure", words: "Where to? Try “move this lecture to Unit 7.1”." };
+  if ((match = text.match(/^(?:delete|remove|trash|get rid of|throw out|throw away)\s+(.+)$/i))) {
+    if (meansOpenLecture(match[1]) && !lectureOnScreen()) {
+      return { kind: "unsure", words: "Open the lecture you want to delete first, or say its name." };
+    }
     const lectures = lecturesMeant(match[1]);
     if (!lectures) return { kind: "unsure", words: "Which lectures? Try “delete lectures from before October”." };
     return { kind: "delete", lectures };
@@ -10741,7 +10821,7 @@ function openShare() {
   document.querySelector("#share-preview-where")!.textContent = `${course ? `${course} · ` : ""}${deck.length === 1 ? "1 flashcard" : `${deck.length} flashcards`}`;
   document.querySelector("#share-preview-title")!.textContent = sharing.title;
   document.querySelector("#share-preview-question")!.replaceChildren(...cardText(deck[0].front));
-  document.querySelector("#share-preview-count")!.textContent = `Tap to flip · 1 of ${deck.length}`;
+  document.querySelector("#share-preview-count")!.textContent = `Tap to see the answer · 1 of ${deck.length}`;
   pickShareHow(0);
   shareDialog.querySelector(".dialog-note")?.remove();
   shareDialog.showModal();
@@ -10767,7 +10847,10 @@ function withoutTimes(nodes: Node[]) {
 }
 
 // one page, everything in it, that works offline in any browser. built as a document (not by
-// gluing strings), so what's in a card can't turn into code
+// gluing strings), so what's in a card can't turn into code. it has to work with no JavaScript
+// at all: an iPhone opens a page sent by Messages, Mail or AirDrop in a preview that doesn't run
+// any (Dec 18, nothing could be flipped). so each card is a <details> you tap open, and the
+// script only adds one-card-at-a-time where it can run
 function sharedPage(title: string, where: string, cards: Card[], notes: string | null) {
   const page = document.implementation.createHTMLDocument(title);
   const head = page.head;
@@ -10797,25 +10880,28 @@ function sharedPage(title: string, where: string, cards: Card[], notes: string |
     bar.className = "bar";
     bar.append(
       Object.assign(page.createElement("h2"), { textContent: "Flashcards" }),
-      Object.assign(page.createElement("span"), { id: "count" }),
+      Object.assign(page.createElement("span"), { id: "count", textContent: cards.length === 1 ? "1 card" : `${cards.length} cards` }),
       Object.assign(page.createElement("button"), { id: "all", type: "button", textContent: "See them all" }),
     );
     section.append(bar);
     const list = page.createElement("div");
     list.className = "cards";
-    for (const card of cards) {
-      const item = page.createElement("button");
-      item.type = "button";
+    cards.forEach((card, index) => {
+      const item = page.createElement("details");
       item.className = "card";
-      const front = page.createElement("span");
-      front.className = "front";
-      front.append(Object.assign(page.createElement("small"), { textContent: "Question" }), ...withoutTimes(cardText(card.front)).map((node) => page.importNode(node, true)));
-      const back = page.createElement("span");
+      const front = page.createElement("summary");
+      front.append(
+        Object.assign(page.createElement("small"), { textContent: `Question ${index + 1}` }),
+        Object.assign(page.createElement("span"), { className: "front" }),
+        Object.assign(page.createElement("span"), { className: "hint", textContent: "Tap to see the answer" }),
+      );
+      front.querySelector(".front")!.append(...withoutTimes(cardText(card.front)).map((node) => page.importNode(node, true)));
+      const back = page.createElement("div");
       back.className = "back";
       back.append(Object.assign(page.createElement("small"), { textContent: "Answer" }), ...withoutTimes(cardText(card.back)).map((node) => page.importNode(node, true)));
       item.append(front, back);
       list.append(item);
-    }
+    });
     section.append(list);
     const nav = page.createElement("div");
     nav.className = "nav";
@@ -10825,6 +10911,21 @@ function sharedPage(title: string, where: string, cards: Card[], notes: string |
       Object.assign(page.createElement("button"), { id: "next", type: "button", textContent: "Next →" }),
     );
     section.append(nav);
+    // with no JavaScript, a phone preview might not open the cards either: every answer, in
+    // order, at the end of the deck. a browser that runs the script never shows it
+    const key = page.createElement("noscript");
+    const keyBox = page.createElement("div");
+    keyBox.className = "key";
+    keyBox.append(Object.assign(page.createElement("h3"), { textContent: "Answer key" }));
+    const answers = page.createElement("ol");
+    for (const card of cards) {
+      const line = page.createElement("li");
+      line.append(...withoutTimes(cardText(card.back)).map((node) => page.importNode(node, true)));
+      answers.append(line);
+    }
+    keyBox.append(answers);
+    key.append(keyBox);
+    section.append(key);
     main.append(section);
   }
 
@@ -10865,17 +10966,30 @@ h2 { margin: 0; font-size: 18px; }
 #count { color: var(--muted); font-size: 14px; margin-right: auto; }
 button { font: inherit; color: inherit; }
 #all, .nav button { padding: 8px 16px; border: 1px solid var(--line); border-radius: 999px; background: var(--card); cursor: pointer; }
-.nav { display: flex; justify-content: center; gap: 10px; margin-top: 14px; }
+/* the buttons only do anything with the script running: hidden until it does */
+#all, .nav { display: none; }
+.js #all { display: inline-block; }
+.js .nav { display: flex; justify-content: center; gap: 10px; margin-top: 14px; }
+.js.all .nav { display: none; }
 .nav button:disabled { opacity: 0.4; cursor: default; }
 #flip { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 700; }
-.card { display: block; width: 100%; min-height: 220px; padding: 28px 24px; border: 1px solid var(--line); border-radius: 20px; background: var(--card); text-align: center; font-size: 22px; line-height: 1.4; cursor: pointer; }
-.card small { display: block; margin-bottom: 12px; color: var(--accent); font-size: 13px; font-weight: 700; }
-.card[hidden], .card .back, .card.flipped .front { display: none; }
-.card.flipped .back { display: block; }
-body.all .card { display: block !important; min-height: 0; margin-bottom: 12px; text-align: left; font-size: 17px; }
-body.all .card .front, body.all .card .back { display: block; }
-body.all .card .back { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
-body.all .nav { display: none; }
+.card { display: block; margin-bottom: 12px; border: 1px solid var(--line); border-radius: 20px; background: var(--card); font-size: 19px; line-height: 1.45; }
+.card summary { display: block; list-style: none; padding: 22px 22px 18px; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+.card summary::-webkit-details-marker { display: none; }
+.card summary::marker { content: ""; }
+.card small { display: block; margin-bottom: 8px; color: var(--accent); font-size: 13px; font-weight: 700; }
+.card .front { display: block; }
+.card .hint { display: block; margin-top: 12px; color: var(--muted); font-size: 13px; }
+.card[open] .hint { display: none; }
+.card .back { margin: 0 22px; padding: 14px 0 20px; border-top: 1px solid var(--line); }
+.card[hidden] { display: none; }
+/* one card at a time, with the script: big and centered, like a flashcard */
+.js:not(.all) .card { min-height: 220px; text-align: center; font-size: 22px; margin-bottom: 0; }
+.js:not(.all) .card summary { padding-top: 32px; }
+.key { margin-top: 28px; padding: 18px 22px; border: 1px solid var(--line); border-radius: 20px; background: var(--card); }
+.key h3 { margin: 0 0 8px; font-size: 16px; }
+.key ol { margin: 0; padding-left: 22px; }
+.key li { margin: 8px 0; }
 .notes { margin-top: 40px; }
 .notes h2 { margin-bottom: 8px; }
 .notes ul { padding-left: 22px; }
@@ -10886,31 +11000,32 @@ footer { margin-top: 48px; padding-top: 16px; border-top: 1px solid var(--line);
 footer a { color: var(--accent); font-weight: 700; }
 `;
 
-// one card at a time: tap or Space to flip, arrows to move. See them all lists every card
+// one card at a time: tap or Space to flip, arrows to move. See them all lists every card. the
+// page works without this (every card listed, tap one to see its answer); this only adds to it
 const SHARED_PAGE_SCRIPT = `
+document.body.classList.add("js");
 const cards = [...document.querySelectorAll(".card")];
 const count = document.getElementById("count");
 const back = document.getElementById("back");
 const next = document.getElementById("next");
 const all = document.getElementById("all");
 let at = 0;
+function listing() { return document.body.classList.contains("all"); }
 function show() {
-  const listing = document.body.classList.contains("all");
-  cards.forEach((card, index) => { card.hidden = !listing && index !== at; card.classList.remove("flipped"); });
-  count.textContent = listing ? cards.length + " cards" : (at + 1) + " of " + cards.length;
+  cards.forEach((card, index) => { card.hidden = !listing() && index !== at; card.open = listing(); });
+  count.textContent = listing() ? cards.length + (cards.length === 1 ? " card" : " cards") : (at + 1) + " of " + cards.length;
   back.disabled = at === 0;
   next.disabled = at === cards.length - 1;
 }
-cards.forEach((card) => card.addEventListener("click", () => { if (!document.body.classList.contains("all")) card.classList.toggle("flipped"); }));
-document.getElementById("flip").addEventListener("click", () => cards[at].classList.toggle("flipped"));
+document.getElementById("flip").addEventListener("click", () => { cards[at].open = !cards[at].open; });
 back.addEventListener("click", () => { if (at > 0) { at--; show(); } });
 next.addEventListener("click", () => { if (at < cards.length - 1) { at++; show(); } });
-all.addEventListener("click", () => { document.body.classList.toggle("all"); all.textContent = document.body.classList.contains("all") ? "One at a time" : "See them all"; show(); });
+all.addEventListener("click", () => { document.body.classList.toggle("all"); all.textContent = listing() ? "One at a time" : "See them all"; show(); });
 document.addEventListener("keydown", (event) => {
-  if (document.body.classList.contains("all")) return;
+  if (listing() || event.metaKey || event.ctrlKey || event.altKey) return;
   if (event.key === "ArrowRight") next.click();
   else if (event.key === "ArrowLeft") back.click();
-  else if (event.key === " ") { event.preventDefault(); cards[at].classList.toggle("flipped"); }
+  else if (event.key === " ") { event.preventDefault(); cards[at].open = !cards[at].open; }
 });
 show();
 `;
