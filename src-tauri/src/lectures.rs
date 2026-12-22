@@ -647,7 +647,7 @@ fn file_name(path: &Path) -> String {
 
 // how long the recording really is, from the wav header (only reads a few bytes).
 // the last line's end time can be off by a few seconds since nothing is said at the very end
-fn audio_length_ms(wav_path: &Path) -> Option<i64> {
+pub fn audio_length_ms(wav_path: &Path) -> Option<i64> {
     // one kept smaller (Settings) has its sound in the .m4a
     if crate::shrink::is_smaller(wav_path) {
         return crate::shrink::length_ms(wav_path);
