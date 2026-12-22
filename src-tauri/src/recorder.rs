@@ -1,10 +1,10 @@
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::SampleFormat;
@@ -22,9 +22,32 @@ struct Output {
     pending: Option<PendingAudio>,
     // how loud the mic is right now, for the level meter
     level: Arc<AtomicU32>,
+    save_rate: u32,
+    // when the mic last handed over sound (or silence was written in its place)
+    heard_at: Instant,
+    // the mic that's open now has handed over sound. a new one is given longer to start
+    // (Bluetooth is slow, and macOS might still be asking if Lecture can use the mic)
+    awake: bool,
+    // took over from another one, so the wait until its first sound goes in as silence
+    took_over: bool,
 }
 
 type SharedOutput = Arc<Mutex<Option<Output>>>;
+
+// how the mic is doing, for the window. a mic that's unplugged (or a pair of headphones that
+// dies) used to end the recording's sound without a word: macOS just stops handing over
+// sound, and the level meter froze on its last value, so the "isn't hearing anything" warning
+// never came either (Dec 22)
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct MicState {
+    // no mic right now. it keeps looking for one
+    pub lost: bool,
+    // the one it's recording from
+    pub name: String,
+    // how many times it had to pick up again, and how long the last gap was
+    pub picked_up: u32,
+    pub missed_secs: u64,
+}
 
 // cpal's Stream can't be sent between threads on macOS, so each recording
 // runs on its own thread and we just keep a way to tell it to stop
@@ -34,6 +57,7 @@ pub struct Recording {
     started_at: Instant,
     marks: Vec<u64>,
     level: Arc<AtomicU32>,
+    mic: Arc<Mutex<MicState>>,
 }
 
 impl Recording {
@@ -43,8 +67,10 @@ impl Recording {
         let (ready_sender, ready_receiver) = mpsc::channel();
         let level = Arc::new(AtomicU32::new(0));
         let thread_level = level.clone();
+        let mic = Arc::new(Mutex::new(MicState::default()));
+        let thread_mic = mic.clone();
         let recording_thread =
-            thread::spawn(move || record(path, pending, thread_level, stop_receiver, ready_sender));
+            thread::spawn(move || record(path, pending, thread_level, thread_mic, stop_receiver, ready_sender));
 
         // wait until the mic is actually open before saying we're recording
         match ready_receiver.recv() {
@@ -54,6 +80,7 @@ impl Recording {
                 started_at: Instant::now(),
                 marks: Vec::new(),
                 level,
+                mic,
             }),
             Ok(Err(error)) => {
                 let _ = recording_thread.join();
@@ -66,6 +93,10 @@ impl Recording {
     // 0.0 to 1.0, how loud the mic was in the last little bit of audio
     pub fn level(&self) -> f32 {
         f32::from_bits(self.level.load(Ordering::Relaxed))
+    }
+
+    pub fn mic(&self) -> MicState {
+        self.mic.lock().map(|mic| mic.clone()).unwrap_or_default()
     }
 
     // saves how far into the recording we are, in milliseconds
@@ -89,27 +120,155 @@ fn record(
     path: PathBuf,
     pending: PendingAudio,
     level: Arc<AtomicU32>,
+    mic: Arc<Mutex<MicState>>,
     stop_receiver: mpsc::Receiver<()>,
     ready_sender: mpsc::Sender<Result<(), String>>,
 ) -> Result<PathBuf, String> {
-    let (stream, output) = match open_mic(&path, pending, level) {
+    let output: SharedOutput = Arc::new(Mutex::new(None));
+    let broken = Arc::new(AtomicBool::new(false));
+    let start = |output: &SharedOutput| -> Result<(cpal::Stream, String), String> {
+        let device = microphone()?;
+        let config = device.default_input_config().map_err(|e| e.to_string())?;
+        start_file(output, &path, pending.clone(), level.clone(), config.sample_rate().0)?;
+        open_mic(device, config, output, &broken)
+    };
+    let (stream, name) = match start(&output) {
         Ok(opened) => opened,
         Err(error) => {
             let _ = ready_sender.send(Err(error.clone()));
             return Err(error);
         }
     };
+    if let Ok(mut mic) = mic.lock() {
+        mic.name = name;
+    }
     let _ = ready_sender.send(Ok(()));
 
     // keep recording until stop is pressed
-    let _ = stop_receiver.recv();
-    drop(stream);
+    let again = || {
+        let device = microphone()?;
+        let config = device.default_input_config().map_err(|e| e.to_string())?;
+        open_mic(device, config, &output, &broken)
+    };
+    keep_recording(stream, &output, &broken, &mic, &stop_receiver, Patience::REAL, again);
 
     // finish the file so the WAV header has the right length
     if let Some(output) = output.lock().map_err(|e| e.to_string())?.take() {
         output.wav.finalize().map_err(|e| e.to_string())?;
     }
     Ok(path)
+}
+
+struct Patience {
+    // how often it looks
+    look: Duration,
+    // a working mic hands over sound about a hundred times a second. nothing for this long
+    // means it's gone
+    quiet: Duration,
+    // how long a mic that was just opened gets to start
+    waking: Duration,
+    // how long between tries for another one
+    retry: Duration,
+}
+
+impl Patience {
+    const REAL: Patience = Patience { look: Duration::from_millis(250), quiet: Duration::from_secs(3), waking: Duration::from_secs(12), retry: Duration::from_secs(1) };
+}
+
+// waits for Stop and watches the mic. if it goes away, whichever mic the Mac has now takes over
+// (its own, usually), and it keeps looking until there is one. the gap is written as silence,
+// so your marks and the transcript's times still line up with the class
+fn keep_recording<S>(
+    stream: S,
+    output: &SharedOutput,
+    broken: &AtomicBool,
+    mic: &Mutex<MicState>,
+    stop_receiver: &mpsc::Receiver<()>,
+    patience: Patience,
+    mut open: impl FnMut() -> Result<(S, String), String>,
+) {
+    let mut stream = Some(stream);
+    let mut lost_at: Option<Instant> = None;
+    let mut tried_at: Option<Instant> = None;
+    let mut trying = String::new();
+    loop {
+        match stop_receiver.recv_timeout(patience.look) {
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            _ => return,
+        }
+        if stream.is_some() {
+            let seen = output.lock().ok().and_then(|output| output.as_ref().map(|output| (output.heard_at, output.awake)));
+            let Some((heard_at, awake)) = seen else { return };
+            // it only counts as back once there's sound from it
+            if let (true, Some(lost)) = (awake, lost_at) {
+                lost_at = None;
+                eprintln!("[recording] picked up again from {trying}");
+                if let Ok(mut mic) = mic.lock() {
+                    mic.lost = false;
+                    mic.name = trying.clone();
+                    mic.picked_up += 1;
+                    mic.missed_secs = lost.elapsed().as_secs();
+                }
+            }
+            // counted from when it was opened if it hasn't said anything yet
+            let since = if awake { heard_at } else { tried_at.map_or(heard_at, |tried| tried.max(heard_at)) };
+            let limit = if awake { patience.quiet } else { patience.waking };
+            if !broken.load(Ordering::SeqCst) && since.elapsed() < limit {
+                continue;
+            }
+            eprintln!("[recording] the mic stopped, looking for another one");
+            // dropped first, so nothing it still had can land after the silence
+            stream = None;
+            lost_at.get_or_insert(heard_at);
+            // the first try is right away, unless this one was a try that went nowhere
+            if awake {
+                tried_at = None;
+            }
+            if let Ok(mut mic) = mic.lock() {
+                mic.lost = true;
+            }
+        }
+        if let Ok(mut output) = output.lock() {
+            if let Some(output) = output.as_mut() {
+                output.fill_with_silence();
+                output.awake = false;
+                output.took_over = true;
+            }
+        }
+        if tried_at.is_some_and(|tried| tried.elapsed() < patience.retry) {
+            continue;
+        }
+        tried_at = Some(Instant::now());
+        broken.store(false, Ordering::SeqCst);
+        match open() {
+            Ok((opened, name)) => {
+                stream = Some(opened);
+                trying = name;
+            }
+            Err(error) => eprintln!("[recording] no mic yet: {error}"),
+        }
+    }
+}
+
+impl Output {
+    // silence from the last sound until now
+    fn fill_with_silence(&mut self) {
+        let samples = (self.heard_at.elapsed().as_secs_f64() * self.save_rate as f64) as usize;
+        if samples == 0 {
+            return;
+        }
+        for _ in 0..samples {
+            let _ = self.wav.write_sample(0i16);
+        }
+        // moved on by exactly what was written, so nothing is lost to rounding
+        self.heard_at += Duration::from_secs_f64(samples as f64 / self.save_rate as f64);
+        self.level.store(0.0f32.to_bits(), Ordering::Relaxed);
+        if let Some(pending) = &self.pending {
+            if let Ok(mut pending) = pending.lock() {
+                pending.extend(std::iter::repeat(0.0f32).take(samples));
+            }
+        }
+    }
 }
 
 // the default mic, unless it's headphones: then the Mac's own. AirPods' mic is pointed at
@@ -142,19 +301,8 @@ fn macs_own_instead(default_name: &str, names: &[String]) -> Option<usize> {
     })
 }
 
-fn open_mic(
-    path: &PathBuf,
-    pending: PendingAudio,
-    level: Arc<AtomicU32>,
-) -> Result<(cpal::Stream, SharedOutput), String> {
-    let device = microphone()?;
-    let supported_config = device.default_input_config().map_err(|e| e.to_string())?;
-    let sample_format = supported_config.sample_format();
-    let config: cpal::StreamConfig = supported_config.into();
-    let channels = config.channels as usize;
-
-    // save as mono at 16k (or the mic's own rate if it's somehow lower)
-    let mic_rate = config.sample_rate.0;
+// the recording's file, as mono at 16k (or the mic's own rate if it's somehow lower)
+fn start_file(output: &SharedOutput, path: &PathBuf, pending: PendingAudio, level: Arc<AtomicU32>, mic_rate: u32) -> Result<(), String> {
     let save_rate = mic_rate.min(SAVE_RATE);
     let spec = hound::WavSpec {
         channels: 1,
@@ -163,16 +311,48 @@ fn open_mic(
         sample_format: hound::SampleFormat::Int,
     };
     let wav = hound::WavWriter::create(path, spec).map_err(|e| e.to_string())?;
-    let output: SharedOutput = Arc::new(Mutex::new(Some(Output {
+    *output.lock().map_err(|e| e.to_string())? = Some(Output {
         wav,
         downsampler: Downsampler::new(mic_rate, save_rate),
         // whisper needs 16k, so a (very unusual) slower mic gets transcribed from the file instead
         pending: (save_rate == SAVE_RATE).then_some(pending),
         level,
-    })));
+        save_rate,
+        heard_at: Instant::now(),
+        awake: false,
+        took_over: false,
+    });
+    Ok(())
+}
+
+// starts a mic into the file that's already open. broken is set if macOS says it went away
+fn open_mic(
+    device: cpal::Device,
+    supported_config: cpal::SupportedStreamConfig,
+    output: &SharedOutput,
+    broken: &Arc<AtomicBool>,
+) -> Result<(cpal::Stream, String), String> {
+    let name = device.name().unwrap_or_else(|_| "another microphone".into());
+    let sample_format = supported_config.sample_format();
+    let config: cpal::StreamConfig = supported_config.into();
+    let channels = config.channels as usize;
+    let mic_rate = config.sample_rate.0;
+    if let Some(output) = output.lock().map_err(|e| e.to_string())?.as_mut() {
+        // the file keeps its rate, so a second mic that's slower than it can't be used
+        if mic_rate < output.save_rate {
+            return Err(format!("{name} is too low quality to carry on with"));
+        }
+        output.downsampler = Downsampler::new(mic_rate, output.save_rate);
+    }
 
     let stream_writer = output.clone();
-    let on_error = |error| eprintln!("stream error: {error}");
+    let stopped = broken.clone();
+    let on_error = move |error| {
+        eprintln!("stream error: {error}");
+        if matches!(error, cpal::StreamError::DeviceNotAvailable) {
+            stopped.store(true, Ordering::SeqCst);
+        }
+    };
 
     // macs usually give f32 samples, but handle i16 just in case
     let stream = match sample_format {
@@ -195,7 +375,7 @@ fn open_mic(
     .map_err(|e| e.to_string())?;
 
     stream.play().map_err(|e| e.to_string())?;
-    Ok((stream, output))
+    Ok((stream, name))
 }
 
 // average all the channels into one sample, bring it down to 16k, and write it to the file
@@ -207,6 +387,11 @@ fn write_mono<T: Copy>(
 ) {
     let Ok(mut guard) = output.lock() else { return };
     let Some(output) = guard.as_mut() else { return };
+    if !output.awake && output.took_over {
+        output.fill_with_silence();
+    }
+    output.awake = true;
+    output.heard_at = Instant::now();
 
     let mut new_samples = Vec::with_capacity(samples.len() / channels);
     for frame in samples.chunks(channels) {
@@ -296,6 +481,106 @@ mod tests {
     fn works_for_44_1k_mics_too() {
         let output = count_output(44_100, 44_100);
         assert!((output as i64 - 16_000).abs() <= 1);
+    }
+
+    fn a_recording(name: &str) -> (PathBuf, SharedOutput, PendingAudio, Arc<AtomicU32>) {
+        let path = std::env::temp_dir().join(format!("lecture-mic-{name}-{}.wav", std::process::id()));
+        let output: SharedOutput = Arc::new(Mutex::new(None));
+        let pending = PendingAudio::default();
+        let level = Arc::new(AtomicU32::new(0));
+        start_file(&output, &path, pending.clone(), level.clone(), 48_000).unwrap();
+        (path, output, pending, level)
+    }
+
+    // a pretend mic: hands over 10 ms of sound at a time until it's dropped or unplugged
+    struct FakeMic(Arc<AtomicBool>);
+    impl Drop for FakeMic {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+    fn plug_in(output: &SharedOutput, rate: u32) -> FakeMic {
+        output.lock().unwrap().as_mut().unwrap().downsampler = Downsampler::new(rate, SAVE_RATE);
+        let on = Arc::new(AtomicBool::new(true));
+        let (running, output) = (on.clone(), output.clone());
+        thread::spawn(move || {
+            while running.load(Ordering::SeqCst) {
+                write_mono(&output, &vec![0.5f32; rate as usize / 100], 1, |sample| sample);
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        FakeMic(on)
+    }
+
+    #[test]
+    fn an_unplugged_mic_hands_over_and_the_times_still_line_up() {
+        let (path, output, pending, level) = a_recording("unplugged");
+        let first = plug_in(&output, 48_000);
+        let unplug = first.0.clone();
+        let mic = Mutex::new(MicState { name: "USB mic".into(), ..Default::default() });
+        let broken = AtomicBool::new(false);
+        let (stop, stopped) = mpsc::channel();
+        let started = Instant::now();
+        thread::scope(|scope| {
+            let (output, broken, mic) = (&output, &broken, &mic);
+            scope.spawn(move || {
+                let patience = Patience { look: Duration::from_millis(10), quiet: Duration::from_millis(150), waking: Duration::from_secs(1), retry: Duration::from_millis(50) };
+                let mut tries = 0;
+                keep_recording(first, output, broken, mic, &stopped, patience, || {
+                    tries += 1;
+                    // nothing plugged in the first few times
+                    if tries < 6 { Err("no mic".into()) } else { Ok((plug_in(output, 44_100), "MacBook Air Microphone".into())) }
+                });
+            });
+            thread::sleep(Duration::from_millis(300));
+            assert!(!mic.lock().unwrap().lost);
+            // it just stops, and nobody says so (what macOS does with the default mic)
+            unplug.store(false, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(300));
+            assert!(mic.lock().unwrap().lost);
+            assert_eq!(f32::from_bits(level.load(Ordering::Relaxed)), 0.0, "the meter doesn't freeze");
+            thread::sleep(Duration::from_millis(500));
+            let now = mic.lock().unwrap().clone();
+            assert_eq!((now.lost, now.name.as_str(), now.picked_up), (false, "MacBook Air Microphone", 1));
+            stop.send(()).unwrap();
+        });
+        // the whole time is in the file, silence where the mic was gone
+        let length = started.elapsed().as_secs_f64();
+        let output = output.lock().unwrap().take().unwrap();
+        output.wav.finalize().unwrap();
+        let samples: Vec<i16> = hound::WavReader::open(&path).unwrap().samples().map(|s| s.unwrap()).collect();
+        let silent = samples.iter().filter(|s| **s == 0).count() as f64 / SAVE_RATE as f64;
+        assert!(silent > 0.25, "{silent}s of silence");
+        assert!(samples.last().unwrap().abs() > 1000, "sound again at the end");
+        // a pretend mic sleeps a little long, so it's only roughly real time
+        let recorded = samples.len() as f64 / SAVE_RATE as f64;
+        assert!((recorded - length).abs() < 0.35, "{recorded}s recorded over {length}s");
+        assert_eq!(pending.lock().unwrap().len(), samples.len(), "the live transcript gets the same");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_mic_that_never_comes_back_still_keeps_what_was_said() {
+        let (path, output, _, _) = a_recording("gone");
+        let first = plug_in(&output, 48_000);
+        let mic = Mutex::new(MicState::default());
+        // macOS said so this time
+        let broken = AtomicBool::new(true);
+        let (stop, stopped) = mpsc::channel();
+        thread::scope(|scope| {
+            let (output, broken, mic) = (&output, &broken, &mic);
+            scope.spawn(move || {
+                let patience = Patience { look: Duration::from_millis(10), quiet: Duration::from_secs(60), waking: Duration::from_secs(60), retry: Duration::from_millis(20) };
+                keep_recording(first, output, broken, mic, &stopped, patience, || Err("no mic".into()));
+            });
+            thread::sleep(Duration::from_millis(200));
+            assert!(mic.lock().unwrap().lost);
+            // Stop works while it's looking
+            stop.send(()).unwrap();
+        });
+        output.lock().unwrap().take().unwrap().wav.finalize().unwrap();
+        assert!(hound::WavReader::open(&path).unwrap().len() > 2000);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

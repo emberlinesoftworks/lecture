@@ -179,6 +179,17 @@
               </span>
               <button id="smaller-recordings" class="switch" type="button" role="switch" aria-checked="false" aria-label="Smaller recordings"><span></span></button>
             </div>
+            <!-- Review: how many cards a day at most (review.rs). 15 unless you pick another -->
+            <div class="settings-card settings-only">
+              <span class="settings-card-words">
+                <span class="language-model-top">
+                  <span class="full-speed-name">Review: cards a day</span>
+                  <span class="plan-badge plan-badge-pro">Pro</span>
+                </span>
+                <span class="full-speed-note">The most Review asks for in a day, about 20 seconds a card. The rest waits, so a skipped day never doubles up.</span>
+              </span>
+              <div id="review-limit" class="review-limit" role="group" aria-label="Cards a day"></div>
+            </div>
             <div class="settings-card settings-only">
               <span class="settings-card-words">
                 <span class="language-model-top">
@@ -727,28 +738,50 @@
       </div>
     </dialog>
 
-    <!-- Lecture Pro: what it adds and what it costs (buying comes in 1.0, it's free during the beta) -->
+    <!-- Lecture Pro: what it adds and the three ways to get it. buying opens with 1.0, it's free
+         during the beta. the plans are drawn in main.ts (drawPlans) -->
     <dialog id="pro-dialog" class="sheet-dialog pro-dialog" aria-labelledby="pro-title">
       <div class="pro-left">
-        <span id="pro-kicker" class="sheet-kicker"></span>
-        <h2 id="pro-title" class="sheet-title">Lecture Pro</h2>
-        <p class="pro-about">Turns every recording into something to study, all on your Mac:</p>
+        <div>
+          <span id="pro-kicker" class="sheet-kicker"></span>
+          <h2 id="pro-title" class="sheet-title">Lecture Pro</h2>
+        </div>
+        <p class="pro-about">Turns every class into something to study, all on your Mac:</p>
         <ul class="pro-perks">
           <li>Notes, short or step by step, with every point linked to its moment</li>
-          <li>Flashcards from each lecture</li>
-          <li>A name for every lecture</li>
-          <li>A warning when a number in the notes wasn't said in class</li>
-          <li>Slides that follow along with the lecture</li>
+          <li>Flashcards and practice tests from what was said in class</li>
+          <li>Math and answers worked out again, with a warning when something looks wrong</li>
+          <li>Review: a few cards a day, and more of the right ones before an exam</li>
+          <li>Focus topics, so you know what to study first</li>
+          <li>Ask Lecture to find, sort and quiz you with ⌘K</li>
           <li>The most accurate speech model</li>
         </ul>
+        <p class="pro-free">Recording, transcripts, search and slides are free, always.</p>
       </div>
       <div class="pro-right">
-        <span class="test-label">Early price</span>
-        <div class="pro-price"><strong>$29</strong><s>$39</s></div>
-        <p class="pro-terms">Pay once and it's yours to keep. A year of updates is included, then $19 a year if you want more.</p>
-        <button id="pro-buy" type="button" class="study-button primary">Get Lecture Pro</button>
-        <button id="pro-key" type="button" class="study-button">I have a license key</button>
-        <button type="button" class="pro-later" data-close>Not now</button>
+        <div id="pro-plans" class="pro-plans" role="radiogroup" aria-label="Plans"></div>
+        <button id="pro-buy" type="button" class="study-button primary"></button>
+        <p id="pro-terms" class="pro-terms"></p>
+        <form id="pro-key-form" class="pro-key-form" hidden>
+          <input id="pro-key-input" type="text" autocomplete="off" spellcheck="false" placeholder="Paste your key" aria-label="Your key" />
+          <button type="submit" class="study-button">Use it</button>
+        </form>
+        <div class="pro-links">
+          <button id="pro-key" type="button" class="pro-later">I have a key</button>
+          <button id="pro-check" type="button" class="pro-later" hidden>Check my key again</button>
+          <button type="button" class="pro-later" data-close>Not now</button>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- a pass is about to end, or did. once each -->
+    <dialog id="pass-dialog" class="ask-dialog" aria-labelledby="pass-title">
+      <h2 id="pass-title" class="ask-title"></h2>
+      <p id="pass-stays" class="ask-detail"></p>
+      <p id="pass-stops" class="ask-detail"></p>
+      <div class="ask-buttons">
+        <button type="button" class="text-button" data-close>OK</button>
+        <button id="pass-plans" type="button" class="download-button">See the plans</button>
       </div>
     </dialog>
 
@@ -761,7 +794,9 @@
         <li><strong>Home</strong><span>Pick up the lecture you left off, see your next exam, and your newest lectures.</span></li>
         <li><strong>The class as you record it</strong><span>A big clock and a timeline of the whole class, with your marks pinned on it.</span></li>
         <li><strong>Notes, flashcards and slides next to the transcript</strong><span>With the player along the bottom, and your marks and exam moments on it.</span></li>
-        <li><strong>Studying</strong><span>Bigger cards and a dot for each one. Match and practice tests are on their way.</span></li>
+        <li><strong>Practice tests</strong><span>Made from your own classes, with answers checked and a list of what to go back over.</span></li>
+        <li><strong>Review and Focus topics</strong><span>A few cards a day, more of the right ones before an exam, and what to study first.</span></li>
+        <li><strong>If your microphone disconnects</strong><span>Lecture picks up with another one and keeps the times lined up.</span></li>
       </ul>
       <div class="sheet-buttons">
         <button type="button" class="study-button primary" data-close>Got it</button>

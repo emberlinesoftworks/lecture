@@ -191,6 +191,8 @@ function recordedAtFromPath(path: string) {
 function setRecording(isRecording: boolean) {
   silentSince = 0;
   micWarningShowing = false;
+  micLost = false;
+  micPickedUp = 0;
   statusText.classList.remove("warning");
   document.body.classList.toggle("recording-active", isRecording);
   recordButton.classList.toggle("recording", isRecording);
@@ -247,9 +249,44 @@ function checkForSilence(level: number) {
   }
 }
 
+// the mic went away (unplugged, headphones died). the app looks for another one by itself and
+// fills the gap with silence, this just says so
+type MicState = { lost: boolean; name: string; picked_up: number; missed_secs: number };
+let micLost = false;
+let micPickedUp = 0;
+let micAskedAt = 0;
+const MIC_GONE = "Your microphone disconnected. Plug one in, or Lecture switches to another one as soon as it can. Everything so far is safe";
+
+async function checkMic() {
+  if (Date.now() - micAskedAt < 1000) return;
+  micAskedAt = Date.now();
+  const mic = await invoke<MicState | null>("mic_state").catch(() => null);
+  if (!mic || !recordButton.classList.contains("recording")) return;
+  // a mark says "Marked…" on the same line, so the warning comes back after a few seconds
+  if (mic.lost && micLost && statusText.textContent !== MIC_GONE && Date.now() - messageSetAt > 4000) statusText.textContent = MIC_GONE;
+  if (mic.lost && !micLost) {
+    micLost = true;
+    micWarningShowing = false;
+    statusText.classList.add("warning");
+    statusText.textContent = MIC_GONE;
+    // pages without that line get a note instead of both
+    if (statusText.offsetParent === null) showToast("Your microphone disconnected. Looking for another one…", 8000);
+  } else if (!mic.lost && mic.picked_up > micPickedUp) {
+    micLost = false;
+    micPickedUp = mic.picked_up;
+    silentSince = 0;
+    statusText.classList.remove("warning");
+    const missed = mic.missed_secs > 0 ? `. About ${countOf(mic.missed_secs, "second")} went unheard` : "";
+    const words = `Recording again, from ${mic.name}${missed}`;
+    statusText.textContent = words;
+    if (statusText.offsetParent === null) showToast(words, 8000);
+  }
+}
+
 async function updateMeter() {
   const level = await invoke<number>("mic_level");
-  checkForSilence(level);
+  checkMic();
+  if (!micLost) checkForSilence(level);
   // square root so quiet speech still moves the bars
   const height = Math.max(0.08, Math.min(1, Math.sqrt(level) * 1.3));
 
@@ -1427,7 +1464,7 @@ function openLineMenu(anchor: HTMLElement, index: number) {
   if (lectureCourse) {
     item("Add to exam notes", () => chooseExamFor(anchor, index));
   }
-  if (proNames) {
+  if (proNames && currentPath && canMake(currentPath)) {
     item("Make a flashcard from this", () => openCardPopup(anchor, index));
   }
   fixPopup.replaceChildren(buttons);
@@ -2271,6 +2308,190 @@ async function refreshLectureList() {
 // undefined until we've asked once, then whether this is Lecture Pro
 let proNames: boolean | undefined;
 
+// is Pro on, and why (license.rs). proNames says the app has Pro in it, which is enough to open
+// anything already made. making something new needs a pass, or one of the 3 free lectures. Pro
+// checks this itself too, this is only so the window offers the right button
+type Plan = "semester" | "year" | "forever";
+type PassNotice = { kind: "soon" | "ended"; plan: Plan; ends: number; until: number };
+type ProStatus = {
+  on: boolean;
+  why: "beta" | "forever" | "pass" | "grace" | "ended" | "free";
+  plan: Plan | null;
+  ends: number | null;
+  until: number | null;
+  free_left: number;
+  free_lectures: string[];
+  selling: boolean;
+  notice: PassNotice | null;
+};
+let proStatus: ProStatus | null = null;
+
+async function loadProStatus() {
+  try {
+    proStatus = await invoke<ProStatus | null>("plugin:lecture-pro|pro_status");
+  } catch {
+    // the free app has no Pro to ask
+  }
+}
+
+function proOn() {
+  return proStatus ? proStatus.on : proNames === true;
+}
+
+function canMake(path: string) {
+  return proOn() || Boolean(proStatus?.free_lectures.includes(fileOf(path)));
+}
+
+const PLAN_NAMES: Record<Plan, string> = { semester: "Semester", year: "Year", forever: "Forever" };
+
+function dayWords(secs: number) {
+  return new Date(secs * 1000).toLocaleDateString(undefined, { month: "long", day: "numeric", year: "numeric" });
+}
+
+// a mic test shouldn't use up a free lecture (LONG_ENOUGH_MS in license.rs)
+const FREE_LONG_ENOUGH_MS = 10 * 60 * 1000;
+
+// where Write notes or Make flashcards would be, for a lecture Pro isn't on for
+function proOffer(path: string) {
+  const box = document.createElement("div");
+  box.className = "pro-offer";
+  const buttons = document.createElement("div");
+  buttons.className = "pro-offer-buttons";
+  const left = proStatus?.free_left ?? 0;
+  const lecture = allLectures.find((other) => other.path === path);
+  const longEnough = !lecture || lecture.duration_ms > FREE_LONG_ENOUGH_MS;
+  let words: string;
+  if (left > 0 && longEnough) {
+    words = "Pro turns this class into notes, flashcards and a practice test. It takes a few minutes on your Mac.";
+    buttons.append(makeButton(`Try Pro on this lecture (${left} free left)`, "study-button primary", () => tryPro(path)));
+  } else if (left > 0) {
+    words = `Notes, flashcards and practice tests come with Lecture Pro. You can try it free on ${countOf(left, "lecture")} longer than 10 minutes.`;
+  } else if (proStatus?.why === "ended") {
+    words = "Your Pro pass ended. Everything it made is still here, and new notes, flashcards and tests need another one.";
+  } else {
+    words = "You've used your free lectures, and what they made is yours to keep. Pro does this for every class.";
+  }
+  buttons.append(makeButton(left > 0 ? "See what Pro adds" : "See the plans", `study-button${left > 0 ? "" : " primary"}`, () => openPro()));
+  box.append(makeText("p", "", words), buttons);
+  return box;
+}
+
+const tryingPro = new Set<string>();
+
+async function tryPro(path: string) {
+  if (tryingPro.has(path)) return;
+  tryingPro.add(path);
+  try {
+    // it can't make anything without the model, so that comes first
+    const model = await invoke<LanguageModelStatus>("plugin:lecture-pro|language_model_status");
+    if (!model.downloaded) {
+      showSetup(false);
+      await showLanguageModel(false);
+      if (!model.downloading) drawLanguageModel("missing", "Pro needs this first. It's a one-time 3 GB download, then go back to your lecture and press Try Pro.");
+      languageModel.scrollIntoView({ block: "center" });
+      return;
+    }
+    const when = await invoke<string>("plugin:lecture-pro|try_pro", { path });
+    await loadProStatus();
+    // progress may have come in already, and that's the better news
+    const soon = when === "now" ? 0 : when;
+    const notesKey = writingKey(path, noteStyle);
+    if (!notesWriting.has(notesKey)) notesWriting.set(notesKey, soon);
+    if (!cardsMaking.has(path)) cardsMaking.set(path, soon);
+    if (!practiceMaking.has(path)) practiceMaking.set(path, "soon");
+    practiceTrouble.delete(path);
+    redrawForPro();
+  } catch (error) {
+    showToast(String(error), 6000);
+  } finally {
+    tryingPro.delete(path);
+  }
+}
+
+// a pass started or ended, or a free lecture was used: whatever is showing goes by the new answer
+function redrawForPro() {
+  if (currentPath) {
+    drawNotes();
+    drawCards();
+    showTitleSuggestion();
+  }
+  reviewBannerCache = null;
+  if (page === "cards" && !studying && !reviewing) drawDecks();
+  if (page === "tests") showTestReadiness();
+  if (page === "focus") showFocusWaiting();
+  if (!setup.hidden) {
+    showWhatsPro();
+    showProCard();
+  }
+  if (proDialog.open) drawPlans();
+}
+
+async function proChanged() {
+  await loadProStatus();
+  await refreshModelStatus().catch(() => {});
+  redrawForPro();
+  if (!setup.hidden && !firstLaunchSetup && !downloading) pickModel(modelStatus?.current ?? pickedModel);
+  getFastIfNeeded();
+  tellAboutPass();
+}
+listen("pro-changed", proChanged);
+
+// Pro ended and only Most accurate is on this Mac. it keeps working until the free model is
+// here, so class is never without a transcript
+let gettingFast = false;
+async function getFastIfNeeded() {
+  if (!modelStatus?.needs_fast || gettingFast || downloading || recordButton.classList.contains("recording")) return;
+  gettingFast = true;
+  try {
+    await invoke("download_model", { choice: "fast" });
+    await refreshModelStatus();
+    if (!setup.hidden && !firstLaunchSetup) pickModel(modelStatus?.current ?? pickedModel);
+  } catch (error) {
+    // tried again next time Lecture opens
+    console.warn("the free speech model didn't download", error);
+  } finally {
+    gettingFast = false;
+  }
+}
+
+// one note about two weeks before a pass ends and one when it does, never during class or over
+// something else that's open. it's marked as seen once it's closed
+const passDialog = document.querySelector<HTMLDialogElement>("#pass-dialog")!;
+let passShown: PassNotice | null = null;
+
+function tellAboutPass() {
+  const notice = proStatus?.notice;
+  if (!notice || passDialog.open || document.querySelector("dialog[open]") || firstLaunchSetup) return;
+  if (recordButton.classList.contains("recording") || document.hidden) return;
+  const name = PLAN_NAMES[notice.plan];
+  const over = Date.now() / 1000 >= notice.until;
+  document.querySelector("#pass-title")!.textContent =
+    notice.kind === "soon" ? `Your ${name} pass ends ${dayWords(notice.ends)}` : `Your ${name} pass ended`;
+  document.querySelector("#pass-stays")!.textContent =
+    "Everything you made stays. Your recordings, transcripts, notes, flashcards and tests all still open, and recording and transcribing are free.";
+  const stops = "new notes, flashcards and tests, Review, asking Lecture to do things with ⌘K, and the most accurate speech model";
+  document.querySelector("#pass-stops")!.textContent = over
+    ? `What stopped: ${stops}. Nothing was charged, and nothing will be unless you get another pass.`
+    : `Pro keeps working until ${dayWords(notice.until)}. After that these stop: ${stops}. It won't renew or charge you by itself.`;
+  passShown = notice;
+  passDialog.showModal();
+}
+
+passDialog.addEventListener("close", async () => {
+  if (!passShown) return;
+  const { kind, ends } = passShown;
+  passShown = null;
+  await invoke("plugin:lecture-pro|pro_notice_seen", { kind, ends }).catch(() => {});
+  await loadProStatus();
+});
+document.querySelector("#pass-plans")!.addEventListener("click", () => {
+  passDialog.close();
+  openPro();
+});
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) tellAboutPass();
+});
+
 // while you type, Pro's model waits a moment. it shares the mac's graphics chip with this
 // window, so letters showed up a second late while it was getting lectures ready (Dec 17).
 // starting on focus means it's usually out of the way before the first key
@@ -2390,6 +2611,12 @@ const titleSuggestion = document.querySelector<HTMLElement>("#title-suggestion")
 
 async function loadNameSuggestions(lectures: LectureSummary[]) {
   if (proNames === false) return;
+  // known before anything is drawn, so the right buttons show the first time
+  if (proNames === undefined) {
+    await loadProStatus();
+    // once Lecture has drawn itself, not in the middle of it opening
+    setTimeout(tellAboutPass, 1500);
+  }
   try {
     nameSuggestions = await invoke<Record<string, string>>("plugin:lecture-pro|name_suggestions", {
       lectures: lectures.map((lecture) => ({ path: lecture.path, title: lecture.title })),
@@ -2481,7 +2708,7 @@ function showSparkState(spark: HTMLButtonElement, path: string) {
 
 // under the open lecture's title, and the Suggest a name button next to Transcribe again
 function showTitleSuggestion() {
-  suggestNameButton.hidden = !proNames || !currentPath;
+  suggestNameButton.hidden = !proNames || !currentPath || !(canMake(currentPath) || namingNow.has(currentPath));
   titleSuggestion.replaceChildren();
   if (!proNames || !currentPath) return;
   const working = namingNow.has(currentPath);
@@ -2876,6 +3103,9 @@ function drawNotes() {
     const path = currentPath;
     const style = noteStyle;
     state.append(dot, words, cancelButton(() => cancelJob("notes", path, style)));
+  } else if (!canMake(currentPath)) {
+    state.className = "";
+    state.append(proOffer(currentPath));
   } else {
     const words = document.createElement("p");
     const kind = noteStyle === "short" ? "short" : "step-by-step";
@@ -3971,6 +4201,9 @@ function drawCards() {
             ? `Making flashcards… ${Math.round(making * 100)}%`
             : "Making flashcards…";
       state.append(dot, words, cancelButton(() => cancelJob("cards", path)));
+    } else if (!canMake(path)) {
+      state.className = "";
+      state.append(proOffer(path));
     } else {
       const words = document.createElement("p");
       words.textContent = cardsTrouble.get(path) ?? "No flashcards for this lecture yet. Making them takes about a minute.";
@@ -4018,7 +4251,6 @@ function drawCards() {
   const flip = makeButton("Show answer", "study-button primary", () => flashcard.click());
   const next = makeButton("Next →", "study-button", () => goToCard(cardNumber + 1));
   next.disabled = cardNumber === deck.length - 1;
-  controls.append(previous, flip, next);
 
   // the answer's time, only once you've turned the card over
   let time: HTMLButtonElement | null = null;
@@ -4034,8 +4266,8 @@ function drawCards() {
       player.play().catch(() => {});
       followAgain();
     });
-    controls.append(time);
   }
+  fillControls(controls, [previous, flip, next], time);
 
   // how the answer was checked, under the card once it's turned over (it gives the answer away)
   const checkedLine = checkLine({ kind: "card", path, card });
@@ -4894,6 +5126,11 @@ function drawTestTab() {
   }
   const count = practiceReady.get(path);
   if (count == null) {
+    if (!canMake(path)) {
+      words.replaceWith(proOffer(path));
+      buttons.remove();
+      return;
+    }
     const trouble = practiceTrouble.get(path);
     words.textContent = trouble
       ? `Couldn't make questions last time. ${trouble}`
@@ -4974,6 +5211,9 @@ function drawRailCards() {
             ? `Making flashcards… ${Math.round(making * 100)}%`
             : "Making flashcards…";
       state.append(dot, words, cancelButton(() => cancelJob("cards", path)));
+    } else if (!canMake(path)) {
+      state.className = "";
+      state.append(proOffer(path));
     } else {
       const words = document.createElement("p");
       words.textContent = cardsTrouble.get(path) ?? "No flashcards for this lecture yet. Making them takes about a minute.";
@@ -5363,7 +5603,7 @@ const deckFilter = document.querySelector<HTMLElement>("#deck-filter")!;
 const reviewBanner = document.querySelector<HTMLButtonElement>("#review-banner")!;
 let deckCourse = "";
 
-reviewBanner.addEventListener("click", () => startReview());
+reviewBanner.addEventListener("click", () => startReview(reviewBanner.dataset.more === "true"));
 
 function drawDeckFilter(courses: [string, string][]) {
   // the course you picked may not have any decks anymore
@@ -5408,12 +5648,49 @@ studyBack.addEventListener("click", () => {
   drawDecks();
 });
 
-// --- Review (Pro): today's cards from every deck (or the course picked above them). right
-// ones come back later each time, missed ones the next day and once more at the end of this
-// round, and up to 20 new cards join a day. Pro keeps the schedule (review.rs) ---
+// --- Review (Pro): today's cards from every deck (or the course picked above them), never
+// more than the day's limit (15 unless you pick another in Settings). right ones come back
+// later each time, missed ones the next day and once more at the end of this round, and a few
+// new cards join a day. two weeks before an exam, its cards go first. Pro keeps the schedule
+// (review.rs) ---
 
 type ReviewCard = { path: string; front: string; back: string; at: number | null; mine: boolean; new: boolean; missed: boolean; checked?: Checked | null };
-type ReviewSet = { cards: ReviewCard[]; due: number; new: number; next: number | null };
+type ExamSoon = { name: string; days_left: number; cards: number; unseen: number };
+type ReviewSet = { cards: ReviewCard[]; due: number; new: number; next: number | null; waiting: number; done: number; exam: ExamSoon | null };
+
+// cards a day, from Settings
+const REVIEW_LIMITS = [10, 15, 25, 40];
+function reviewLimit() {
+  let saved = 0;
+  try {
+    saved = Number(localStorage.getItem("reviewLimit"));
+  } catch {
+    // no saved choice: the usual 15
+  }
+  return REVIEW_LIMITS.includes(saved) ? saved : 15;
+}
+
+// Settings: Review, cards a day. about 20 seconds a card
+const reviewLimitChips = document.querySelector<HTMLElement>("#review-limit")!;
+function drawReviewLimit() {
+  reviewLimitChips.replaceChildren(
+    ...REVIEW_LIMITS.map((count) => {
+      const chip = makeButton(String(count), "deck-chip", () => {
+        try {
+          localStorage.setItem("reviewLimit", String(count));
+        } catch {
+          // it still works for now, just isn't kept
+        }
+        reviewBannerCache = null;
+        drawReviewLimit();
+      });
+      chip.setAttribute("aria-pressed", String(count === reviewLimit()));
+      chip.title = `About ${Math.max(1, Math.round((count * 20) / 60))} minutes a day`;
+      return chip;
+    }),
+  );
+}
+drawReviewLimit();
 type ReviewRun = {
   cards: ReviewCard[];
   at: number;
@@ -5445,8 +5722,18 @@ function reviewDay() {
   return { today: Math.floor(start.getTime() / 1000), until: Math.floor(end.getTime() / 1000) - 1 };
 }
 
-function loadReview(course: string) {
-  return invoke<ReviewSet>("plugin:lecture-pro|review_cards", { course: course || null, ...reviewDay() });
+// more: you finished today's and asked for more, so the limit goes up by one more round
+function loadReview(course: string, more = 0) {
+  const now = new Date();
+  const date = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  return invoke<ReviewSet>("plugin:lecture-pro|review_cards", { course: course || null, ...reviewDay(), date, limit: reviewLimit() + more });
+}
+
+// "Test 4 is tomorrow", "Test 4 is in 9 days"
+function examLine(exam: ExamSoon) {
+  const when = exam.days_left === 0 ? "is today" : exam.days_left === 1 ? "is tomorrow" : `is in ${exam.days_left} days`;
+  const left = exam.unseen > 0 ? `, ${exam.unseen} of its ${countOf(exam.cards, "card")} not seen yet` : "";
+  return `${exam.name} ${when}: its cards come first${left}`;
 }
 
 // "tomorrow", "in 3 days", or a date
@@ -5485,26 +5772,37 @@ async function drawReviewBanner() {
     reviewBanner.hidden = true;
     return;
   }
-  const waiting = set.cards.length;
-  reviewBanner.disabled = waiting === 0;
-  go.hidden = waiting === 0;
-  if (waiting === 0) {
-    title.textContent = "All caught up";
-    detail.textContent = set.next ? `The next card comes back ${comesBack(set.next)}` : "Cards you miss come back sooner";
+  const today = set.cards.length;
+  // done for today with more waiting: the banner offers another round
+  const more = today === 0 && set.waiting > 0;
+  reviewBanner.disabled = today === 0 && !more;
+  reviewBanner.dataset.more = String(more);
+  go.hidden = today === 0 && !more;
+  go.textContent = more ? `Do ${reviewLimit()} more` : "Review";
+  if (today === 0) {
+    title.textContent = set.done > 0 ? "Done for today" : "All caught up";
+    if (more) detail.textContent = `${set.waiting} more can wait for the next days, or do some now`;
+    else detail.textContent = set.next ? `The next card comes back ${comesBack(set.next)}` : "Cards you miss come back sooner";
+    if (set.exam) detail.textContent = `${detail.textContent}. ${examLine(set.exam)}`;
     return;
   }
   title.textContent = set.due > 0 ? "Review what's due" : "Start reviewing";
-  const parts = [];
-  if (set.due > 0) parts.push(`${set.due} due today`);
-  if (set.new > 0) parts.push(`${set.new} new`);
-  detail.textContent = `${parts.join(" and ")}. Cards you miss come back sooner`;
+  // about 20 seconds a card
+  const minutes = Math.max(1, Math.round((today * 20) / 60));
+  const words = [`${countOf(today, "card")} today, about ${minutes} min`];
+  if (set.exam) words.push(examLine(set.exam));
+  else if (set.waiting > 0) words.push(`${set.waiting} more wait for the next days`);
+  detail.textContent = words.join(". ");
 }
 
-async function startReview() {
+// more: another round after today's, one more limit's worth
+async function startReview(more = false) {
   if (!proNames) return;
   let set: ReviewSet;
   try {
-    set = await loadReview(deckCourse);
+    const first = await loadReview(deckCourse);
+    // the limit raised by what you've done today: room for one more round
+    set = more && first.cards.length === 0 ? await loadReview(deckCourse, first.done) : first;
   } catch (error) {
     showToast(String(error), 5000);
     return;
@@ -5588,15 +5886,29 @@ function drawReview() {
 // before the answer: Show answer. after: Missed it or Got it, and the time to hear it
 function drawReviewButtons(run: ReviewRun, controls: HTMLElement, hear: HTMLButtonElement | null) {
   if (!run.showingBack) {
-    controls.replaceChildren(makeButton("Show answer", "study-button primary", () => reviewBody.querySelector<HTMLElement>(".flashcard")?.click()));
+    fillControls(controls, [makeButton("Show answer", "study-button primary", () => reviewBody.querySelector<HTMLElement>(".flashcard")?.click())]);
     return;
   }
   const missed = makeButton("Missed it", "study-button", () => gradeReview(false));
   const got = makeButton("Got it", "study-button primary", () => gradeReview(true));
   missed.title = "Press 1 or ←";
   got.title = "Press 2 or →";
-  controls.replaceChildren(missed, got);
-  if (hear) controls.append(hear);
+  fillControls(controls, [missed, got], hear);
+}
+
+// buttons that stay put: the main ones in the middle, Hear it at… on the right and a short
+// note on the left, so neither pushes them over when it comes and goes. when it's narrow they
+// stack instead (.control-grid)
+function fillControls(row: HTMLElement, middle: Node[], right: Node | null = null, left: Node | null = null) {
+  row.classList.add("control-row");
+  const box = (name: string, inside: Node[]) => {
+    const part = document.createElement("div");
+    part.className = name;
+    part.append(...inside);
+    return part;
+  };
+  const grid = box("control-grid", [box("control-left", left ? [left] : []), box("control-middle", middle), box("control-right", right ? [right] : [])]);
+  row.replaceChildren(grid);
 }
 
 async function gradeReview(right: boolean) {
@@ -5650,6 +5962,14 @@ function drawReviewDone(run: ReviewRun) {
   buttons.append(makeButton("Back to decks", "study-button primary", endReview));
   done.append(buttons);
   reviewBody.append(done);
+  // more waiting past today's limit: they'll come over the next days, or now if you want
+  loadReview(deckCourse)
+    .then((left) => {
+      if (reviewRun !== run || left.cards.length > 0 || left.waiting === 0) return;
+      buttons.prepend(makeButton(`Do ${reviewLimit()} more`, "study-button", () => startReview(true)));
+      done.querySelector(".test-tab-words")?.append(` ${left.waiting} more can wait for the next days.`);
+    })
+    .catch(() => {});
 }
 
 // while you're studying: space flips, left and right go through the deck. it works wherever
@@ -6314,7 +6634,7 @@ function moveChoices(lecture: LectureSummary, inside?: Place): MenuItem[] {
 // everything you can do to it, in one ⋯ so the name has room
   const more = moreButton(`More for ${name}`, () => {
     const items: MenuItem[] = [{ label: "Rename", run: rename }, { label: "Class date…", run: () => askClassDate(more, lecture) }];
-    if (proNames) {
+    if (proNames && (canMake(lecture.path) || namingNow.has(lecture.path))) {
       const working = namingNow.has(lecture.path);
       items.push({
         label: working ? "Stop suggesting a name" : "Suggest a name",
@@ -6729,7 +7049,7 @@ async function endDrag(drop: boolean) {
   }
   try {
     if (toFolder !== current.fromFolder) {
-      const newPath = await invoke<string>("move_lecture", { path: current.path, folder: toFolder });
+      const newPath = await moveLectureFile(current.path, toFolder);
       if (toFolder) closedFolders.delete(toFolder);
       saveClosedFolders();
       if (currentPath === current.path) await openLecture(newPath);
@@ -6946,7 +7266,7 @@ async function moveLecture(path: string, folder: string | null) {
     return;
   }
   try {
-    const newPath = await invoke<string>("move_lecture", { path, folder });
+    const newPath = await moveLectureFile(path, folder);
     if (folder) closedFolders.delete(folder);
     saveClosedFolders();
     if (currentPath === path) await openLecture(newPath);
@@ -7228,6 +7548,49 @@ retranscribeButton.addEventListener("click", async () => {
 // --- recording ---
 
 // only needed if it couldn't transcribe during class (like if the model wasn't installed yet)
+// --- moving a lecture: the one place it happens, so what's in progress on it follows ---
+// notes, flashcards, a name or a check being made for a lecture you move keep going (Pro saves
+// them by the file's name), and Pro tells the window about them at the new place. what the
+// window was keeping for the old place moves along, so it doesn't sit there as "Making…"
+async function moveLectureFile(path: string, folder: string | null): Promise<string> {
+  const newPath = await invoke<string>("move_lecture", { path, folder });
+  followMove(path, newPath);
+  return newPath;
+}
+
+function followMove(from: string, to: string) {
+  if (from === to) return;
+  // the path itself, or inside a key like "cards|<path>|" or "<path>|style|point"
+  const moved = (key: string) => {
+    if (key === from) return to;
+    if (key.startsWith(`${from}|`)) return to + key.slice(from.length);
+    const inside = key.indexOf(`|${from}|`);
+    return inside >= 0 ? key.slice(0, inside + 1) + to + key.slice(inside + 1 + from.length) : null;
+  };
+  const maps: Map<string, unknown>[] = [namingNow, nameNotes, notesWriting, notesTrouble, fixing, cardsMaking, cardsTrouble, checkingNow, checkTrouble, practiceReady, practiceMaking, practiceTrouble, topicsMaking];
+  for (const map of maps) {
+    for (const [key, value] of [...map]) {
+      const now = moved(key);
+      if (now === null) continue;
+      map.delete(key);
+      map.set(now, value);
+    }
+  }
+  const sets: Set<string>[] = [askedForName, cancelling, tooLongLectures, testPicked];
+  for (const set of sets) {
+    for (const key of [...set]) {
+      const now = moved(key);
+      if (now === null) continue;
+      set.delete(key);
+      set.add(now);
+    }
+  }
+  if (from in nameSuggestions) {
+    nameSuggestions[to] = nameSuggestions[from];
+    delete nameSuggestions[from];
+  }
+}
+
 // --- lectures being transcribed can't move yet ---
 // the transcript is written next to the sound when it's done, so moving one mid-way split them
 // apart (Dec 3). a move asked for then waits, and happens as soon as it's finished
@@ -7251,7 +7614,7 @@ async function doneWith(path: string): Promise<string> {
   const folder = movesWhenDone.get(path) ?? null;
   movesWhenDone.delete(path);
   try {
-    const newPath = await invoke<string>("move_lecture", { path, folder });
+    const newPath = await moveLectureFile(path, folder);
     if (folder) closedFolders.delete(folder);
     saveClosedFolders();
     if (currentPath === path) await openLecture(newPath);
@@ -7343,6 +7706,9 @@ recordButton.addEventListener("click", async () => {
         timer.textContent = clockTime(Date.now() - startTime);
       }, 250);
       statusText.textContent = "Recording. Press ⌥⌘M anytime to mark a moment";
+      invoke<string | null>("low_space")
+        .then((words) => words && showToast(words, 10000))
+        .catch(() => {});
       progressText.textContent = "";
       playback.hidden = true;
       setRecording(true);
@@ -7561,6 +7927,8 @@ type ModelStatus = {
   // without Pro, Most accurate can't be picked
   pro: boolean;
   free_during_beta: boolean;
+  // Pro ended with only its model on this Mac
+  needs_fast?: boolean;
 };
 
 let modelStatus: ModelStatus | undefined;
@@ -7680,18 +8048,25 @@ function showWhatsPro() {
   accurateSize.textContent = modelStatus?.free_during_beta ? "1.6 GB, free during the beta" : "1.6 GB";
 }
 
-// the Lecture Pro card in Settings. licenses come with 1.0, so for now it only says so
+// the Lecture Pro card in Settings: which plan you have, and the way to the others
 const proLicenseNote = document.querySelector<HTMLElement>("#pro-license-note")!;
 const proLicenseButton = document.querySelector<HTMLButtonElement>("#pro-license")!;
 
 function showProCard() {
-  const pro = modelStatus?.pro ?? false;
-  proLicenseNote.textContent = pro
-    ? modelStatus?.free_during_beta
-      ? "Free during the beta. Licenses and updates come with 1.0."
-      : "Licenses and updates come with 1.0."
-    : "Notes, flashcards, names for your lectures and the most accurate speech model.";
-  proLicenseButton.textContent = pro ? "License" : "Get Pro";
+  proLicenseNote.textContent = planWords() || "Notes, flashcards, practice tests, Review and the most accurate speech model.";
+  proLicenseButton.textContent = proStatus?.on || modelStatus?.pro ? "Plans" : "Get Pro";
+}
+
+// where you stand, in a sentence. empty if you've never had Pro
+function planWords() {
+  if (proStatus?.why === "beta" || (!proStatus && modelStatus?.free_during_beta)) return "Free for everyone during the beta. Plans start with 1.0.";
+  if (!proStatus) return "";
+  const { why, plan, ends, until, free_left } = proStatus;
+  if (why === "forever") return "Yours forever, with every Lecture update.";
+  if (why === "pass" && plan && ends) return `Your ${PLAN_NAMES[plan]} pass runs until ${dayWords(ends)}.`;
+  if (why === "grace" && plan && until) return `Your ${PLAN_NAMES[plan]} pass ended. Pro keeps working until ${dayWords(until)}.`;
+  if (why === "ended") return "Your Pro pass ended. Everything it made is still here.";
+  return free_left > 0 ? `Try it free on ${countOf(free_left, "lecture")}, right from the lecture.` : "";
 }
 
 document.querySelector("#sample-lecture")!.addEventListener("click", notReadyYet);
@@ -7836,6 +8211,7 @@ new MutationObserver(() => modelButton.classList.toggle("on", !setup.hidden)).ob
 
 refreshModelStatus()
   .then((status) => {
+    getFastIfNeeded();
     if (status.current === null) showSetup(true);
     else recovering = recoverLeftovers().finally(() => (recovering = null));
   })
@@ -8800,7 +9176,9 @@ async function drawTests(): Promise<void> {
   if (testCover !== "one" && shown.length > 1) {
     const quick: [string, () => string[]][] = [];
     if (next) quick.push([lastExam ? "Since the last exam" : "Everything so far", sinceLastExam]);
-    quick.push(["Past 2 weeks", pastTwoWeeks], ["All", () => shown.map((lecture) => lecture.path)], ["None", () => []]);
+    // Clear unticks everything, to pick just one or two by hand. it was called None, which read
+    // like a kind of test (Dec 18)
+    quick.push(["Past 2 weeks", pastTwoWeeks], ["All", () => shown.map((lecture) => lecture.path)], ["Clear", () => []]);
     testQuickPicks = quick.map(([label, paths]) => ({
       paths,
       button: makeButton(label, "test-quick-pick", () => {
@@ -8988,13 +9366,16 @@ function showTestReadiness() {
   const making = picked.filter((path) => practiceMaking.has(path));
   makeTestButton.disabled = proNames ? ready.length === 0 : false;
   prepareTestButton.hidden = !proNames || missing.length === 0;
-  prepareTestButton.textContent = `Get ${missing.length === 1 ? "1 lecture" : `${missing.length} lectures`} ready`;
+  const locked = missing.length > 0 && !missing.some(canMake);
+  prepareTestButton.textContent = locked ? "See the plans" : `Get ${missing.length === 1 ? "1 lecture" : `${missing.length} lectures`} ready`;
   if (!proNames) {
     testNote.textContent = "Practice tests come with Lecture Pro.";
   } else if (picked.length === 0) {
     testNote.textContent = "Pick at least one lecture.";
   } else if (making.length > 0) {
     testNote.textContent = `Getting questions ready for ${making.length === 1 ? "1 lecture" : `${making.length} lectures`}. About a minute each, and you can leave this page.`;
+  } else if (locked) {
+    testNote.textContent = `${ready.length > 0 ? `${missing.length === 1 ? "1 lecture isn't" : `${missing.length} lectures aren't`} ready yet, so the test uses the rest. ` : ""}Making questions for more lectures comes with Lecture Pro.`;
   } else if (ready.length === 0) {
     testNote.textContent = "These lectures don't have questions yet. Getting them ready takes about a minute each on your Mac.";
   } else if (missing.length > 0) {
@@ -9004,8 +9385,13 @@ function showTestReadiness() {
   }
 }
 
-async function prepareTests(paths: string[]) {
-  if (paths.length === 0) return;
+async function prepareTests(picked: string[]) {
+  if (picked.length === 0) return;
+  const paths = picked.filter(canMake);
+  if (paths.length === 0) {
+    openPro();
+    return;
+  }
   for (const path of paths) {
     practiceTrouble.delete(path);
     practiceMaking.set(path, "soon");
@@ -9396,8 +9782,13 @@ function drawTestRun() {
       drawTestRun();
     }
   };
+  // the buttons go in the middle and stay there (fillControls): Hear it at… on the right, the
+  // note that your answer doesn't look like the key on the left
+  const middle: HTMLElement[] = [];
+  let right: HTMLElement | null = null;
+  let left: HTMLElement | null = null;
   if (!answer.checked) {
-    actions.append(
+    middle.push(
       makeButton("Skip", "study-button", () => {
         answer.skipped = true;
         answer.checked = true;
@@ -9405,7 +9796,7 @@ function drawTestRun() {
       }),
     );
     if (question.kind === "short") {
-      actions.append(
+      middle.push(
         makeButton("Show the answer", "study-button primary", () => {
           answer.checked = true;
           drawTestRun();
@@ -9419,21 +9810,21 @@ function drawTestRun() {
         drawTestRun();
       });
       check.disabled = answer.picked === null;
-      actions.append(check);
+      middle.push(check);
     }
   } else if (question.kind === "short" && answer.right === null && !answer.skipped) {
     // you check a short answer yourself
-    const grade = (right: boolean) => {
-      answer.right = right;
+    const grade = (gotIt: boolean) => {
+      answer.right = gotIt;
       drawTestRun();
     };
-    const hear = hearItButton(question);
-    if (hear) actions.append(hear);
-    if (answer.matched === "different") actions.append(makeText("span", "test-mismatch", "This doesn't look like the answer key"));
-    actions.append(makeButton("I missed it", "study-button", () => grade(false)), makeButton("I got it", "study-button primary", () => grade(true)));
+    right = hearItButton(question);
+    if (answer.matched === "different") left = makeText("span", "test-mismatch", "This doesn't look like the answer key");
+    middle.push(makeButton("I missed it", "study-button", () => grade(false)), makeButton("I got it", "study-button primary", () => grade(true)));
   } else {
-    actions.append(makeButton(last ? "See how it went" : "Next question", "study-button primary", next));
+    middle.push(makeButton(last ? "See how it went" : "Next question", "study-button primary", next));
   }
+  fillControls(actions, middle, right, left);
 
   testRunBox.replaceChildren(top, bar, card, actions);
   // a short answer starts in its box. otherwise the main button is where Return goes
@@ -9755,22 +10146,28 @@ function showFocusWaiting() {
       makeText("span", "naming-dot", ""),
       makeText("span", "", `Finding topics in ${making.length === 1 ? "1 lecture" : `${making.length} lectures`}. About a minute each, it keeps going if you leave.`),
     );
+  } else if (missing.length > 0 && !missing.some(canMake)) {
+    focusWaiting.replaceChildren(
+      makeText("span", "", `${missing.length === 1 ? "1 lecture doesn't" : `${missing.length} lectures don't`} have topics yet. Finding them comes with Lecture Pro.`),
+      makeButton("See the plans", "study-button", () => openPro()),
+    );
   } else if (missing.length > 0) {
     focusWaiting.replaceChildren(
       makeText("span", "", `${missing.length === 1 ? "1 lecture doesn't" : `${missing.length} lectures don't`} have topics yet.`),
       makeButton(`Find ${missing.length === 1 ? "its" : "their"} topics`, "study-button", () => {
-        for (const path of missing) topicsMaking.set(path, "soon");
+        const finding = missing.filter(canMake);
+        for (const path of finding) topicsMaking.set(path, "soon");
         showFocusWaiting();
         // just the topics first, about a minute a lecture. the practice questions come after
-        invoke<string>("plugin:lecture-pro|find_topics", { paths: missing })
+        invoke<string>("plugin:lecture-pro|find_topics", { paths: finding })
           .then((when) => {
             if (when === "done") {
-              for (const path of missing) topicsMaking.delete(path);
+              for (const path of finding) topicsMaking.delete(path);
               drawFocus();
             }
           })
           .catch((error) => {
-            for (const path of missing) topicsMaking.delete(path);
+            for (const path of finding) topicsMaking.delete(path);
             showToast(String(error), 5000);
             showFocusWaiting();
           });
@@ -10455,7 +10852,7 @@ function answerAssistant(query: string) {
   }
   const plan = understand(text);
   // asking Lecture to do things is Pro. searching has always been for everyone
-  if (!proNames && plan.kind !== "find" && plan.kind !== "open") {
+  if (!proOn() && plan.kind !== "find" && plan.kind !== "open") {
     showAnswer(
       searchButton(text),
       makeText("p", "assistant-later", "Asking Lecture to move, delete or study things for you comes with Lecture Pro. Nothing was changed."),
@@ -10717,7 +11114,7 @@ async function doMove(lectures: LectureSummary[], to: Place) {
       continue;
     }
     try {
-      const newPath = await invoke<string>("move_lecture", { path: lecture.path, folder: to.path });
+      const newPath = await moveLectureFile(lecture.path, to.path);
       back.set(newPath, lecture.folder);
       if (currentPath === lecture.path) await openLecture(newPath);
       moved++;
@@ -10737,7 +11134,7 @@ async function doMove(lectures: LectureSummary[], to: Place) {
       makeButton("Undo", "study-button", async () => {
         for (const [path, folder] of back) {
           try {
-            const original = await invoke<string>("move_lecture", { path, folder });
+            const original = await moveLectureFile(path, folder);
             if (currentPath === path) await openLecture(original);
           } catch {
             // one that moved again since stays where it is
@@ -11064,19 +11461,123 @@ shareGo.addEventListener("click", async () => {
 });
 document.querySelector("#study-share")!.addEventListener("click", openShare);
 
-// --- Lecture Pro: what it adds and what it costs. buying comes in 1.0 ---
+// --- Lecture Pro: what it adds and the three ways to get it. buying opens with 1.0 ---
 
 const proDialog = document.querySelector<HTMLDialogElement>("#pro-dialog")!;
+const proPlans = document.querySelector<HTMLElement>("#pro-plans")!;
+const proBuy = document.querySelector<HTMLButtonElement>("#pro-buy")!;
+const proKey = document.querySelector<HTMLButtonElement>("#pro-key")!;
+const proCheck = document.querySelector<HTMLButtonElement>("#pro-check")!;
+const proKeyForm = document.querySelector<HTMLFormElement>("#pro-key-form")!;
+const proKeyInput = document.querySelector<HTMLInputElement>("#pro-key-input")!;
+
+// Forever first, it's the one to get. the early price is over after 200 people or 60 days: take
+// early out then. the shop has the last word on prices, this is what the app shows
+type PlanCard = { plan: Plan; price: number; early?: number; about: string };
+const PLANS: PlanCard[] = [
+  { plan: "forever", price: 49, early: 39, about: "Pay once. Every Lecture update and new feature included." },
+  { plan: "year", price: 29, about: "12 months of Pro" },
+  { plan: "semester", price: 24, about: "5 months of Pro" },
+];
+const EARLY_WORDS = "Early price for the first 200 people or the first 60 days, whichever comes first.";
+let pickedPlan: Plan = "forever";
+
+function drawPlans() {
+  document.querySelector("#pro-kicker")!.textContent = proStatus?.why === "beta" || modelStatus?.free_during_beta ? "Free during the beta" : planWords();
+  const mine = proStatus?.why === "forever";
+  proPlans.replaceChildren(
+    ...(mine ? [] : PLANS).map((card) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = card.plan === "forever" ? "pro-plan best" : "pro-plan";
+      button.setAttribute("role", "radio");
+      button.setAttribute("aria-checked", String(card.plan === pickedPlan));
+      // one stop for Tab, arrows go between them
+      button.tabIndex = card.plan === pickedPlan ? 0 : -1;
+      button.dataset.plan = card.plan;
+      const price = makeText("span", "pro-plan-price", "");
+      if (card.early) price.append(makeText("s", "", `$${card.price}`));
+      price.append(`$${card.early ?? card.price}`);
+      button.append(makeText("span", "pro-plan-name", PLAN_NAMES[card.plan]), price, makeText("span", "pro-plan-about", card.early ? `${card.about} ${EARLY_WORDS}` : card.about));
+      button.addEventListener("click", () => pickPlan(card.plan));
+      return button;
+    }),
+  );
+  const picked = PLANS.find((card) => card.plan === pickedPlan)!;
+  proBuy.hidden = mine;
+  proBuy.textContent = `Get ${PLAN_NAMES[picked.plan]} for $${picked.early ?? picked.price}`;
+  document.querySelector("#pro-terms")!.textContent = mine
+    ? "You have Lecture Pro forever, with every Lecture update. Thank you."
+    : "No subscription. You pay once, and nothing renews or charges you by itself. What Pro makes is yours to keep, even after a pass ends.";
+  proKey.hidden = mine;
+  proDialog.querySelector("[data-close]")!.textContent = mine ? "Done" : "Not now";
+  proCheck.hidden = !proStatus?.plan;
+}
+
+function pickPlan(plan: Plan, focus = false) {
+  pickedPlan = plan;
+  drawPlans();
+  if (focus) proPlans.querySelector<HTMLButtonElement>(`[data-plan="${plan}"]`)?.focus();
+}
+
+proPlans.addEventListener("keydown", (event) => {
+  const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[event.key];
+  if (!step) return;
+  event.preventDefault();
+  const at = PLANS.findIndex((card) => card.plan === pickedPlan);
+  pickPlan(PLANS[(at + step + PLANS.length) % PLANS.length].plan, true);
+});
 
 function openPro() {
-  document.querySelector("#pro-kicker")!.textContent = modelStatus?.pro && modelStatus.free_during_beta ? "Free during the beta" : "Lecture Pro";
+  pickedPlan = "forever";
+  proKeyForm.hidden = true;
+  proKeyInput.value = "";
   proDialog.querySelector(".dialog-note")?.remove();
-  proDialog.showModal();
+  drawPlans();
+  if (!proDialog.open) proDialog.showModal();
 }
 
-for (const id of ["#pro-buy", "#pro-key"]) {
-  document.querySelector(id)!.addEventListener("click", () => dialogNote(proDialog, "Not ready yet, coming in 1.0"));
+// the shop's links go here once it's open
+proBuy.addEventListener("click", () =>
+  dialogNote(proDialog, `Buying opens when 1.0 comes out.${modelStatus?.free_during_beta ? " Until then everything in Pro is free." : ""}`),
+);
+
+proKey.addEventListener("click", () => {
+  if (!proStatus?.selling) {
+    dialogNote(proDialog, "Keys start working when 1.0 comes out.");
+    return;
+  }
+  proKeyForm.hidden = !proKeyForm.hidden;
+  if (!proKeyForm.hidden) proKeyInput.focus();
+});
+
+// both wait on the store, so they can't be pressed twice
+async function askStore(button: HTMLButtonElement, command: string, args = {}) {
+  if (button.disabled) return false;
+  button.disabled = true;
+  dialogNote(proDialog, "Checking your key…");
+  try {
+    await invoke(command, args);
+    await proChanged();
+    dialogNote(proDialog, planWords());
+    return true;
+  } catch (error) {
+    dialogNote(proDialog, String(error));
+    return false;
+  } finally {
+    button.disabled = false;
+  }
 }
+
+proKeyForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = proKeyForm.querySelector("button")!;
+  if (await askStore(button, "plugin:lecture-pro|activate_pro", { key: proKeyInput.value })) {
+    proKeyInput.value = "";
+    proKeyForm.hidden = true;
+  }
+});
+proCheck.addEventListener("click", () => askStore(proCheck, "plugin:lecture-pro|check_pro_key"));
 
 // --- What's new in this version ---
 

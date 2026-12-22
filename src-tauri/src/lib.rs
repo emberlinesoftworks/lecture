@@ -2,6 +2,7 @@ pub mod cooling;
 pub mod courses;
 pub mod crosscheck;
 pub mod dictionary;
+pub mod disk;
 pub mod emphasis;
 pub mod importer;
 pub mod lectures;
@@ -145,7 +146,8 @@ fn start_recording(app: tauri::AppHandle, state: State<AppState>, folder: Option
     // named after now, or the next second no other lecture has (Record right after Stop, or
     // an import that went a few seconds ahead). a taken name would write over that lecture
     let taken = lectures::taken_times(&lecture_folder(&app)?);
-    let mut timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    // a clock set before 1970 gives 0 instead of a crash: the next free second still applies
+    let mut timestamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
     while taken.contains(&timestamp) || save_in.join(format!("lecture-{timestamp}.wav")).exists() {
         timestamp += 1;
     }
@@ -245,6 +247,29 @@ fn mic_level(state: State<AppState>) -> f32 {
         .as_ref()
         .map(|active| active.recording.level())
         .unwrap_or(0.0)
+}
+
+// said once when class starts, if the Mac is nearly full
+#[tauri::command]
+fn low_space(app: tauri::AppHandle) -> Option<String> {
+    disk::low_for_class(&app.path().document_dir().ok()?)
+}
+
+// is the mic still there. the window asks about once a second while recording. when it goes
+// away the Dock icon bounces until you look, since you're probably in your notes and not looking at Lecture
+static MIC_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[tauri::command]
+fn mic_state(window: tauri::WebviewWindow, state: State<AppState>) -> Option<recorder::MicState> {
+    let mic = state.recording.lock().unwrap().as_ref().map(|active| active.recording.mic());
+    let lost = mic.as_ref().is_some_and(|mic| mic.lost);
+    if lost && !MIC_LOST.swap(lost, std::sync::atomic::Ordering::SeqCst) {
+        let _ = window.request_user_attention(Some(tauri::UserAttentionType::Critical));
+    }
+    if !lost {
+        MIC_LOST.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+    mic
 }
 
 #[tauri::command]
@@ -373,10 +398,29 @@ impl Drop for FileTranscribing {
     }
 }
 
-fn transcribe_file(app: &tauri::AppHandle, model_path: &std::path::Path, wav_path: &std::path::Path) -> Result<Vec<transcriber::Segment>, String> {
+const BUSY_TRANSCRIBING: &str = "Another recording is being transcribed. Wait for it to finish, then try again.";
+
+// one file at a time. the window only ever starts one, but if two ever overlapped they'd both
+// run whisper on the GPU and share STOP_FILE (a Cancel would stop both, and the first to end
+// would say nothing's transcribing while the other still was). so the second is turned away
+// here, before it says it's started
+fn start_transcribing_file() -> Result<FileTranscribing, String> {
     use std::sync::atomic::Ordering::SeqCst;
-    TRANSCRIBING_FILE.store(true, SeqCst);
-    let _done = FileTranscribing;
+    if QUITTING.load(SeqCst) {
+        return Err("Lecture is quitting. It picks this up again next time it opens.".into());
+    }
+    TRANSCRIBING_FILE.compare_exchange(false, true, SeqCst, SeqCst).map(|_| FileTranscribing).map_err(|_| BUSY_TRANSCRIBING.to_string())
+}
+
+// claimed: from start_transcribing_file, let go when this ends
+fn transcribe_file(
+    app: &tauri::AppHandle,
+    model_path: &std::path::Path,
+    wav_path: &std::path::Path,
+    claimed: FileTranscribing,
+) -> Result<Vec<transcriber::Segment>, String> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let _done = claimed;
     // a Cancel from an earlier one doesn't count for this one, unless the app is quitting
     if !QUITTING.load(SeqCst) {
         STOP_FILE.store(false, SeqCst);
@@ -428,11 +472,12 @@ async fn transcribe(app: tauri::AppHandle, path: String, marks: Vec<u64>) -> Res
 
     // whisper takes a while, so run it off the main thread to keep the window responsive
     let wav_path = lecture_file(&app, &path)?;
+    let claimed = start_transcribing_file()?;
     let progress_app = app.clone();
     // like recording-changed, so anything heavy can wait until this is done
     let _ = app.emit("file-transcribing", true);
     let lines = tauri::async_runtime::spawn_blocking(move || {
-        transcribe_file(&progress_app, &model_path, &wav_path)
+        transcribe_file(&progress_app, &model_path, &wav_path, claimed)
     })
     .await;
     let _ = app.emit("file-transcribing", false);
@@ -469,10 +514,11 @@ async fn retranscribe(app: tauri::AppHandle, path: String) -> Result<Transcript,
     // nothing on disk changes until whisper is done, so Cancel (or an error) leaves the
     // lecture exactly how it was, its old .before.json included
     let audio_path = wav_path.clone();
+    let claimed = start_transcribing_file()?;
     let progress_app = app.clone();
     let _ = app.emit("file-transcribing", true);
     let lines = tauri::async_runtime::spawn_blocking(move || {
-        transcribe_file(&progress_app, &model_path, &audio_path)
+        transcribe_file(&progress_app, &model_path, &audio_path, claimed)
     })
     .await;
     let _ = app.emit("file-transcribing", false);
@@ -1204,7 +1250,7 @@ fn set_full_speed(app: tauri::AppHandle, on: bool) -> Result<(), String> {
 #[tauri::command]
 fn model_status(app: tauri::AppHandle) -> Result<models::ModelStatus, String> {
     let mut status = models::status(&models_folder(&app)?, pro());
-    status.free_during_beta = PRO_FREE_DURING_BETA;
+    status.free_during_beta = PRO_FREE_DURING_BETA && pro();
     Ok(status)
 }
 
@@ -1251,11 +1297,16 @@ fn mark_shortcut() -> Shortcut {
 // same code through run_with_pro and adds its own features as a plugin
 
 // Pro features are unlocked for everyone until the paid launch. turn this off then
-const PRO_FREE_DURING_BETA: bool = true;
+pub const PRO_FREE_DURING_BETA: bool = true;
 
 const NEEDS_PRO: &str = "That's part of Lecture Pro.";
 
 static PRO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// the Pro app calls this when a pass starts or ends, so Most accurate follows along
+pub fn set_pro(on: bool) {
+    PRO.store(on, std::sync::atomic::Ordering::Relaxed);
+}
 
 fn pro() -> bool {
     PRO.load(std::sync::atomic::Ordering::Relaxed)
@@ -1271,7 +1322,8 @@ pub fn run_with_pro(context: tauri::Context<tauri::Wry>, pro_features: tauri::pl
 }
 
 fn start(context: tauri::Context<tauri::Wry>, pro_features: Option<tauri::plugin::TauriPlugin<tauri::Wry>>) {
-    PRO.store(pro_features.is_some() || PRO_FREE_DURING_BETA, std::sync::atomic::Ordering::Relaxed);
+    // with Pro's plugin there, it decides (set_pro)
+    set_pro(PRO_FREE_DURING_BETA);
     let mut builder = tauri::Builder::default();
     if let Some(pro_features) = pro_features {
         builder = builder.plugin(pro_features);
@@ -1319,6 +1371,8 @@ fn start(context: tauri::Context<tauri::Wry>, pro_features: Option<tauri::plugin
             stop_recording,
             mark_moment,
             mic_level,
+            mic_state,
+            low_space,
             transcribe,
             retranscribe,
             cancel_transcribing,
@@ -1401,6 +1455,18 @@ fn start(context: tauri::Context<tauri::Wry>, pro_features: Option<tauri::plugin
 #[cfg(test)]
 mod slides_header_tests {
     use super::urlencoding_decode;
+    use super::{start_transcribing_file, BUSY_TRANSCRIBING, TRANSCRIBING_FILE};
+
+    #[test]
+    fn only_one_file_transcribes_at_a_time() {
+        let first = start_transcribing_file().expect("nothing else is transcribing");
+        assert_eq!(start_transcribing_file().err().as_deref(), Some(BUSY_TRANSCRIBING));
+        assert!(TRANSCRIBING_FILE.load(std::sync::atomic::Ordering::SeqCst));
+        // done (or cancelled, or failed): the next one can start
+        drop(first);
+        assert!(!TRANSCRIBING_FILE.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(start_transcribing_file().is_ok());
+    }
 
     #[test]
     fn decodes_the_lecture_header() {
