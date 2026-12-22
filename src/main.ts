@@ -1545,7 +1545,7 @@ function lineText(segment: Segment, lineIndex: number) {
 
   const marked = [
     ...(segment.fixes ?? []).map((fix, index) => ({ start: fix.start, end: fix.end, fix, index })),
-    ...(SHOW_UNSURE ? (segment.unsure ?? []) : []).map((unsure, index) => ({ start: unsure.start, end: unsure.end, unsure, index })),
+    ...(showUnsure() ? (segment.unsure ?? []) : []).map((unsure, index) => ({ start: unsure.start, end: unsure.end, unsure, index })),
   ].sort((a, b) => a.start - b.start);
 
   for (const spot of marked) {
@@ -1582,10 +1582,8 @@ function lineText(segment: Segment, lineIndex: number) {
 // so their second opinions were mostly wrong. the confidence is still saved with each transcript,
 // so a better second opinion (the on-device language model) can turn this back on
 const SHOW_UNSURE = false;
-// slides that follow the lecture (Pro): off for the beta. scored on Unit 6 (Dec 5), 20 of 21
-// page changes landed within a minute but 4 to 6 pages went up where they weren't being talked
-// about, and the wrong slide does more harm than none. the code stays for a better way to match
-const FOLLOW_SLIDES = false;
+// and it's part of Pro when it's on
+const showUnsure = () => SHOW_UNSURE && proOn();
 
 function openUnsurePopup(word: HTMLElement, line: number, index: number, unsure: Unsure) {
   closeFixPopup();
@@ -2489,7 +2487,9 @@ document.querySelector("#pass-plans")!.addEventListener("click", () => {
   openPro();
 });
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) tellAboutPass();
+  if (document.hidden) return;
+  tellAboutPass();
+  tellNews();
 });
 
 // while you type, Pro's model waits a moment. it shares the mac's graphics chip with this
@@ -3160,11 +3160,6 @@ async function pdfjs() {
 async function loadSlides(path: string) {
   closeFullSlide();
   slidesFile = null;
-  // a new lecture, new slides or a new transcript: the times get worked out again
-  slideTimes = null;
-  slideTimesKey = null;
-  slidesFollow = true;
-  slidesUnreadable = false;
   slideNumber = 1;
   try {
     slidesFile = await invoke<string | null>("lecture_slides", { path });
@@ -3201,9 +3196,6 @@ async function drawSlides() {
       slideDeck = { file, task, doc };
     }
     await drawSlide();
-    syncSlides();
-    // coming back to the tab mid-lecture opens on the slide that's up now
-    followTheLecture();
   } catch (error) {
     slidesView.hidden = true;
     slidesEmpty.hidden = false;
@@ -3219,7 +3211,6 @@ async function drawSlide() {
   slidePrev.disabled = slideNumber === 1;
   slideNext.disabled = slideNumber === doc.numPages;
   slideCanvas.setAttribute("aria-label", `Slide ${slideNumber}`);
-  drawSaid();
 
   if (!slideFull.hidden) drawFullSlide();
   const page = await doc.getPage(slideNumber);
@@ -3229,11 +3220,9 @@ async function drawSlide() {
   // so the size watcher below doesn't draw it a second time
   slideWidthDrawn = slidesView.clientWidth;
   const controls = slidesView.querySelector<HTMLElement>(".slide-controls")!.offsetHeight + 14;
-  // with the lines said under it, the slide leaves room for a few of them
   const room = lectureSlides.clientHeight - 32 - controls;
-  const tall = slideTimes?.some((time) => time !== null) ? room * 0.62 : room;
   // never smaller than readable: in a short window the tab scrolls instead
-  const fit = Math.min(width / size.width, Math.max(tall, 180) / size.height);
+  const fit = Math.min(width / size.width, Math.max(room, 180) / size.height);
   const ratio = window.devicePixelRatio || 1;
   const viewport = page.getViewport({ scale: fit * ratio });
   slideRender?.cancel();
@@ -3474,15 +3463,9 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
-// flipping by hand stops the slides following the recording, until Follow the lecture,
-// play, or a line is clicked
-function goToSlide(number: number, byHand = true) {
+function goToSlide(number: number) {
   if (!slideDeck) return;
   const next = Math.min(Math.max(1, number), slideDeck.doc.numPages);
-  if (byHand && slideTimes && next !== slideNumber) {
-    slidesFollow = false;
-    updateFollowButton();
-  }
   if (next === slideNumber) return;
   slideNumber = next;
   // a new slide starts out fitting the window again
@@ -3628,190 +3611,6 @@ async function attachDroppedSlides(source: string) {
     slidesAdded(path, source.split("/").pop() ?? "the slides");
   } catch (error) {
     statusText.textContent = String(error);
-  }
-}
-
-// --- slides that follow the lecture (Pro): which slide was up when, and what was said ---
-
-// for each slide, when it went up (ms into the recording), or null if it couldn't be placed.
-// null altogether while it's being worked out, or without Pro
-let slideTimes: (number | null)[] | null = null;
-let slideTimesKey: string | null = null;
-let slidesFollow = true;
-// scanned slides (pictures of text) have no words to go by
-let slidesUnreadable = false;
-const slideSaid = document.querySelector<HTMLElement>("#slide-said")!;
-const slidesFollowButton = document.querySelector<HTMLButtonElement>("#slides-follow")!;
-
-// reads the words off every slide and asks Pro when each one went up
-async function syncSlides() {
-  const path = currentPath;
-  const deck = slideDeck;
-  if (!FOLLOW_SLIDES || !proNames || !path || !deck) return;
-  const key = `${path}|${deck.file}|${slidesVersion}`;
-  if (slideTimesKey === key) return;
-  slideTimesKey = key;
-  try {
-    const slides: string[] = [];
-    for (let number = 1; number <= deck.doc.numPages; number++) {
-      const page = await deck.doc.getPage(number);
-      const content = await page.getTextContent();
-      slides.push(content.items.map((item) => ("str" in item ? item.str : "")).join(" "));
-    }
-    if (slides.every((slide) => !slide.trim())) {
-      slidesUnreadable = true;
-      drawSaid();
-      return;
-    }
-    const times = await invoke<(number | null)[]>("plugin:lecture-pro|slide_times", { path, slides });
-    // another lecture or other slides may have come along while it read
-    if (slideTimesKey !== key) return;
-    slideTimes = times;
-  } catch {
-    if (slideTimesKey !== key) return;
-    slideTimes = null;
-  }
-  followTheLecture();
-  drawSlide();
-}
-
-// the slide that was up at this point in the recording (counting from 1), if any was placed by then
-function slideAt(ms: number): number | null {
-  if (!slideTimes) return null;
-  let found: number | null = null;
-  slideTimes.forEach((time, index) => {
-    if (time !== null && time <= ms) found = index + 1;
-  });
-  return found;
-}
-
-// when the slide after this one went up, so its lines stop there
-function slideEnds(number: number): number {
-  for (const time of slideTimes?.slice(number) ?? []) {
-    if (time !== null) return time;
-  }
-  return Infinity;
-}
-
-function followTheLecture() {
-  if (!slideTimes || !slidesFollow || view !== "slides") return;
-  const number = slideAt(player.currentTime * 1000);
-  if (number !== null && number !== slideNumber) goToSlide(number, false);
-  else markSaidLine();
-}
-
-function updateFollowButton() {
-  slidesFollowButton.hidden = slidesFollow || !slideTimes?.some((time) => time !== null);
-}
-
-slidesFollowButton.addEventListener("click", () => {
-  slidesFollow = true;
-  updateFollowButton();
-  followTheLecture();
-});
-
-player.addEventListener("timeupdate", followTheLecture);
-player.addEventListener("seeked", followTheLecture);
-player.addEventListener("play", () => {
-  if (slidesFollow || !slideTimes) return;
-  slidesFollow = true;
-  updateFollowButton();
-  followTheLecture();
-});
-
-function playSlideFrom(ms: number) {
-  player.currentTime = ms / 1000;
-  slidesFollow = true;
-  updateFollowButton();
-  player.play().catch(() => {});
-}
-
-// under the slide: when it went up, and the lines said while it was up
-function drawSaid() {
-  updateFollowButton();
-  slideSaid.replaceChildren();
-  if (slidesUnreadable) {
-    slideSaid.hidden = false;
-    slideSaid.append(saidNote("These slides are pictures, with no words Lecture can read, so they can't follow the recording. Flip through them with the arrows."));
-    return;
-  }
-  slideSaid.hidden = !slideTimes;
-  if (!slideTimes) return;
-
-  if (slideTimes.every((time) => time === null)) {
-    slideSaid.append(saidNote("These don't seem to go with this lecture: nothing on them matches what was talked about. You can still flip through them."));
-    return;
-  }
-
-  const time = slideTimes[slideNumber - 1];
-  if (time === null || time === undefined) {
-    // the closest placed slide before it, so there's still somewhere to start listening
-    const before = slideTimes.slice(0, slideNumber - 1).filter((time): time is number => time !== null).pop();
-    const note = saidNote("This slide didn't come up in what was said, or it's mostly a picture.");
-    if (before !== undefined) {
-      const around = document.createElement("button");
-      around.type = "button";
-      around.className = "text-button";
-      around.textContent = `Play from ${formatTime(before)}, the slide before`;
-      around.addEventListener("click", () => playSlideFrom(before));
-      note.append(" ", around);
-    }
-    slideSaid.append(note);
-    return;
-  }
-
-  const head = document.createElement("div");
-  head.className = "slide-said-head";
-  const when = document.createElement("span");
-  when.textContent = `Up at ${formatTime(time)}`;
-  const play = document.createElement("button");
-  play.type = "button";
-  play.className = "text-button";
-  play.textContent = "Play from here";
-  play.addEventListener("click", () => playSlideFrom(time));
-  head.append(when, play);
-
-  const list = document.createElement("ol");
-  list.className = "slide-said-lines";
-  const ends = slideEnds(slideNumber);
-  for (const segment of segments) {
-    if (segment.hidden || segment.start_ms < time || segment.start_ms >= ends) continue;
-    const item = document.createElement("li");
-    const line = document.createElement("button");
-    line.type = "button";
-    line.className = "slide-said-line";
-    line.dataset.start = String(segment.start_ms);
-    line.dataset.end = String(segment.end_ms);
-    const at = document.createElement("span");
-    at.className = "slide-said-time";
-    at.textContent = formatTime(segment.start_ms);
-    const words = document.createElement("span");
-    words.textContent = segment.text;
-    line.append(at, words);
-    line.addEventListener("click", () => playSlideFrom(segment.start_ms));
-    item.append(line);
-    list.append(item);
-  }
-  slideSaid.append(head, list);
-  markSaidLine();
-}
-
-function saidNote(text: string) {
-  const note = document.createElement("p");
-  note.className = "slide-said-note";
-  note.textContent = text;
-  return note;
-}
-
-// lights the line playing now, like the transcript does
-function markSaidLine() {
-  const now = player.currentTime * 1000;
-  for (const line of slideSaid.querySelectorAll<HTMLElement>(".slide-said-line")) {
-    const playing = now >= Number(line.dataset.start) && now < Number(line.dataset.end);
-    if (playing !== line.classList.contains("current")) {
-      line.classList.toggle("current", playing);
-      if (playing && slidesFollow && !player.paused) line.scrollIntoView({ block: "center", behavior: "smooth" });
-    }
   }
 }
 
@@ -7529,7 +7328,7 @@ retranscribeButton.addEventListener("click", async () => {
     transcribingLabel = "";
     // only show it if they're still looking at the same lecture
     if (currentPath === path) showTranscript(path, transcript);
-    if (SHOW_UNSURE) crossCheck(path);
+    if (showUnsure()) crossCheck(path);
     const seconds = Math.round((Date.now() - started) / 1000);
     statusText.textContent = `Transcribed again in ${seconds}s. The old version is saved next to it as .before.json`;
     await refreshLectureList();
@@ -7642,7 +7441,7 @@ async function transcribe(path: string, marks: number[], totalMs: number) {
     statusText.textContent = `Transcribed in ${seconds}s`;
     showTranscript(path, transcript);
     if (segments.length > 0 && page === "record") setPage("lectures");
-    if (SHOW_UNSURE) crossCheck(path);
+    if (showUnsure()) crossCheck(path);
   } finally {
     transcribingLabel = "";
     showTranscribeBar(null);
@@ -7673,7 +7472,7 @@ recordButton.addEventListener("click", async () => {
         statusText.textContent = `Transcript ready${markNote}`;
         showTranscript(stopped.path, stopped.transcript);
         if (segments.length > 0) setPage("lectures");
-        if (SHOW_UNSURE) crossCheck(stopped.path);
+        if (showUnsure()) crossCheck(stopped.path);
       } else {
         try {
           await transcribe(stopped.path, stopped.marks, recordedMs);
@@ -8212,8 +8011,15 @@ new MutationObserver(() => modelButton.classList.toggle("on", !setup.hidden)).ob
 refreshModelStatus()
   .then((status) => {
     getFastIfNeeded();
-    if (status.current === null) showSetup(true);
-    else recovering = recoverLeftovers().finally(() => (recovering = null));
+    if (status.current === null) {
+      showSetup(true);
+      // brand new here, so nothing is news
+      newsIsSeen();
+      return;
+    }
+    // after the note about a pass, if there is one
+    setTimeout(tellNews, 2500);
+    recovering = recoverLeftovers().finally(() => (recovering = null));
   })
   .catch((error) => (statusText.textContent = String(error)));
 
@@ -11583,7 +11389,34 @@ proCheck.addEventListener("click", () => askStore(proCheck, "plugin:lecture-pro|
 
 const whatsNew = document.querySelector<HTMLDialogElement>("#whats-new")!;
 
+// which list you've seen, by its data-news
+const NEWS_SEEN = "newsSeen";
+
+function newsIsSeen() {
+  try {
+    localStorage.setItem(NEWS_SEEN, whatsNew.dataset.news!);
+  } catch {
+    // nowhere to keep it, so it opens again next time
+  }
+}
+
+// once after an update, never during class or over something else that's open. one that couldn't
+// open waits for the next time you come back to the window
+function tellNews() {
+  let seen: string | null;
+  try {
+    seen = localStorage.getItem(NEWS_SEEN);
+  } catch {
+    // opening on every launch would be worse than never
+    return;
+  }
+  if (seen === whatsNew.dataset.news || document.querySelector("dialog[open]") || !setup.hidden) return;
+  if (recordButton.disabled || recordButton.classList.contains("recording") || document.hidden) return;
+  openWhatsNew();
+}
+
 async function openWhatsNew() {
+  newsIsSeen();
   let version = "";
   try {
     version = await getVersion();
@@ -11592,6 +11425,8 @@ async function openWhatsNew() {
   }
   document.querySelector("#whats-new-version")!.textContent = version ? `Lecture ${version}` : "Lecture";
   whatsNew.showModal();
+  // Got it takes the focus, and in a small window that scrolled past the top of the list
+  whatsNew.scrollTop = 0;
 }
 
 document.querySelector("#open-whats-new")!.addEventListener("click", openWhatsNew);

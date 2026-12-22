@@ -578,13 +578,10 @@
                     <button id="slide-next" class="icon-button" type="button" aria-label="Next slide">
                       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /></svg>
                     </button>
-                    <button id="slides-follow" class="text-button" type="button" hidden>Follow the lecture</button>
                     <span class="slide-controls-gap"></span>
                     <button id="slides-replace" class="text-button" type="button">Replace</button>
                     <button id="slides-remove" class="text-button" type="button">Remove</button>
                   </div>
-                  <!-- what was said while this slide was up (Pro) -->
-                  <div id="slide-said" class="slide-said"></div>
                 </div>
                 <input id="slides-input" type="file" accept="application/pdf,.pdf" hidden />
               </section>
@@ -785,8 +782,9 @@
       </div>
     </dialog>
 
-    <!-- What's new in this version -->
-    <dialog id="whats-new" class="sheet-dialog whats-new" aria-labelledby="whats-new-title">
+    <!-- What's new. opens by itself once after an update. when the list changes, change data-news
+         too, that's what makes it open. a small fix that leaves the list alone opens nothing -->
+    <dialog id="whats-new" data-news="0.5.0" class="sheet-dialog whats-new" aria-labelledby="whats-new-title">
       <span id="whats-new-version" class="sheet-kicker"></span>
       <h2 id="whats-new-title" class="sheet-title">What's new</h2>
       <ul class="whats-new-list">

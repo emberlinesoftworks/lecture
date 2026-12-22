@@ -804,8 +804,8 @@ fn change_back_fix(app: tauri::AppHandle, path: String, line: usize, fix: usize)
 async fn cross_check(app: tauri::AppHandle, state: State<'_, AppState>, path: String) -> Result<Transcript, String> {
     let wav_path = lecture_file(&app, &path)?;
     let transcript = lectures::load_transcript(&wav_path)?;
-    // not during class, one model running is plenty
-    if state.recording.lock().unwrap().is_some() {
+    // part of Pro. and not during class, one model running is plenty
+    if !pro() || state.recording.lock().unwrap().is_some() {
         return Ok(transcript);
     }
     let folder = models_folder(&app)?;
