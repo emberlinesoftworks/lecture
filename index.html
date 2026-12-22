@@ -787,7 +787,7 @@
     <dialog id="whats-new" data-news="0.5.0" class="sheet-dialog whats-new" aria-labelledby="whats-new-title">
       <span id="whats-new-version" class="sheet-kicker"></span>
       <h2 id="whats-new-title" class="sheet-title">What's new</h2>
-      <ul class="whats-new-list">
+      <ul class="whats-new-list" tabindex="0" aria-labelledby="whats-new-title">
         <li><strong>A new look</strong><span>Night-ink blues and ember orange, in dark and light mode.</span></li>
         <li><strong>Home</strong><span>Pick up the lecture you left off, see your next exam, and your newest lectures.</span></li>
         <li><strong>The class as you record it</strong><span>A big clock and a timeline of the whole class, with your marks pinned on it.</span></li>
@@ -797,7 +797,7 @@
         <li><strong>If your microphone disconnects</strong><span>Lecture picks up with another one and keeps the times lined up.</span></li>
       </ul>
       <div class="sheet-buttons">
-        <button type="button" class="study-button primary" data-close>Got it</button>
+        <button type="button" class="study-button primary" data-close autofocus>Got it</button>
       </div>
     </dialog>
 

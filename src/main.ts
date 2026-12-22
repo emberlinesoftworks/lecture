@@ -11425,8 +11425,8 @@ async function openWhatsNew() {
   }
   document.querySelector("#whats-new-version")!.textContent = version ? `Lecture ${version}` : "Lecture";
   whatsNew.showModal();
-  // Got it takes the focus, and in a small window that scrolled past the top of the list
-  whatsNew.scrollTop = 0;
+  // from the top, wherever you'd scrolled to last time
+  whatsNew.querySelector(".whats-new-list")!.scrollTop = 0;
 }
 
 document.querySelector("#open-whats-new")!.addEventListener("click", openWhatsNew);
