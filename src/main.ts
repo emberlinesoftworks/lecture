@@ -857,7 +857,7 @@ function drawContinue(lecture: LectureSummary | undefined, ready: Awaited<Return
   const length = lecture.duration_ms / 1000;
   const meta = [spot > 0 ? `Stopped at ${clockTime(spot * 1000)} of ${clockTime(lecture.duration_ms)}` : lectureDetails(lecture)];
   if (ready?.notes) meta.push("Notes ready");
-  if (ready?.cards) meta.push(`${ready.cards} flashcards`);
+  if (ready?.cards) meta.push(countOf(ready.cards, "flashcard"));
 
   homeContinue.append(
     makeText("span", "home-where", lecture.folder ? placeLabel(lecture.folder) : "Lectures"),
@@ -876,7 +876,7 @@ function drawContinue(lecture: LectureSummary | undefined, ready: Awaited<Return
   actions.className = "home-actions";
   actions.append(makeButton(spot > 0 ? "Resume" : "Play", "home-button primary", () => resumeLecture(lecture.path)));
   if (ready?.notes) actions.append(makeButton("Read the notes", "home-button", () => readNotes(lecture.path)));
-  if (ready?.cards) actions.append(makeButton(`Study ${ready.cards} cards`, "home-button", () => studyFromHome(lecture)));
+  if (ready?.cards) actions.append(makeButton(`Study ${countOf(ready.cards, "card")}`, "home-button", () => studyFromHome(lecture)));
   homeContinue.append(actions);
 }
 
@@ -896,7 +896,7 @@ function drawRecent(lectures: LectureSummary[], ready: (Awaited<ReturnType<typeo
     const chips = document.createElement("span");
     chips.className = "home-chips";
     if (has?.notes) chips.append(makeText("span", "home-chip notes-chip", "Notes"));
-    if (has?.cards) chips.append(makeText("span", "home-chip notes-chip", `${has.cards} cards`));
+    if (has?.cards) chips.append(makeText("span", "home-chip notes-chip", countOf(has.cards, "card")));
     if (has?.slides) chips.append(makeText("span", "home-chip", "Slides"));
     if (chips.childElementCount) card.append(chips);
     card.addEventListener("click", () => openFromList(lecture.path));
@@ -2186,7 +2186,7 @@ speedButton.addEventListener("click", () => {
 
 // on the Slides tab, left and right go through the slides (space still plays)
 document.addEventListener("keydown", (event) => {
-  if (page !== "lectures" || view !== "slides" || playback.hidden || !slidesFile) return;
+  if (page !== "lectures" || view !== "slides" || playback.hidden || !slidesFile || document.querySelector("dialog[open]")) return;
   if (event.metaKey || event.ctrlKey || event.altKey) return;
   if (event.target instanceof Element && event.target.closest("input, textarea, select")) return;
   if (event.key === "ArrowRight") {
@@ -2200,7 +2200,7 @@ document.addEventListener("keydown", (event) => {
 
 // space plays and pauses, unless you're typing or on a button
 document.addEventListener("keydown", (event) => {
-  if (event.code !== "Space" || playback.hidden || page !== "lectures") return;
+  if (event.code !== "Space" || playback.hidden || page !== "lectures" || document.querySelector("dialog[open]")) return;
   const target = event.target as HTMLElement;
   if (target.closest("input, textarea, button")) return;
   event.preventDefault();
@@ -2391,6 +2391,8 @@ async function tryPro(path: string) {
     }
     const when = await invoke<string>("plugin:lecture-pro|try_pro", { path });
     await loadProStatus();
+    // cancelled a moment ago and trying again: its progress counts again
+    for (const key of [jobKey("name", path), jobKey("notes", path, noteStyle), jobKey("cards", path), jobKey("practice", path)]) cancelling.delete(key);
     // progress may have come in already, and that's the better news
     const soon = when === "now" ? 0 : when;
     const notesKey = writingKey(path, noteStyle);
@@ -2520,7 +2522,7 @@ const askedForName = new Set<string>();
 // the window goes back right away. progress that was already on its way is ignored until
 // Pro says it's stopped (an empty reason), so the button doesn't flip back to Cancel
 
-type ProJob = "name" | "notes" | "cards";
+type ProJob = "name" | "notes" | "cards" | "practice";
 const cancelling = new Set<string>();
 const jobKey = (job: ProJob, path: string, style?: NoteStyle) => `${job}|${path}|${style ?? ""}`;
 
@@ -2538,6 +2540,9 @@ async function cancelJob(job: ProJob, path: string, style?: NoteStyle) {
     cardsMaking.delete(path);
     if (path === currentPath) drawCards();
     if (page === "cards" && !studying) drawDecks();
+  } else if (job === "practice") {
+    practiceMaking.delete(path);
+    redrawTestTab(path);
   }
   try {
     await invoke("plugin:lecture-pro|cancel_job", { path, job, style: style ?? null });
@@ -3826,7 +3831,9 @@ function buildNotes(notes: string) {
 }
 
 // one line of notes: words, $math$ and (12:40) times
-function noteText(line: string): Node[] {
+// path: the lecture it's from, when that might not be the one that's open (Review, a test, ⌘K).
+// a time there used to play the same minute of whatever lecture was open (Dec 22)
+function noteText(line: string, path?: string): Node[] {
   // small models sometimes add **bold** anyway
   const text = line.replace(/\*\*(.+?)\*\*/g, "$1");
   const nodes: Node[] = [];
@@ -3856,7 +3863,14 @@ function noteText(line: string): Node[] {
       time.className = "notes-time";
       time.textContent = `${match[2]}:${match[3]}`;
       time.title = "Hear this part";
-      time.addEventListener("click", () => {
+      time.addEventListener("click", (event) => {
+        // on a card, the click is for the time and doesn't turn the card over too
+        event.stopPropagation();
+        if (path !== undefined && path !== currentPath) {
+          if (assistant.open) assistant.close();
+          hearMoment(path, secs);
+          return;
+        }
         player.currentTime = Math.max(0, secs - JUMP_EARLY_SECS);
         player.play().catch(() => {});
         followAgain();
@@ -3873,9 +3887,9 @@ function noteText(line: string): Node[] {
 
 // a card side that's only math, like $\frac{9}{2}$, is drawn full size. inside a line of text a
 // fraction comes out tiny
-function cardText(text: string): Node[] {
+function cardText(text: string, path?: string): Node[] {
   const only = text.trim().match(/^\$([^$]+)\$$/);
-  if (!only) return noteText(text);
+  if (!only) return noteText(text, path);
   const math = document.createElement("span");
   math.className = "notes-math card-math";
   math.innerHTML = temml.renderToString(only[1], { displayMode: true, throwOnError: false });
@@ -4908,6 +4922,7 @@ function drawTestTab() {
           ? `Getting questions ready… ${Math.round(making * 100)}%`
           : "Getting questions ready… about a minute. You can keep studying.",
     );
+    buttons.append(cancelButton(() => cancelJob("practice", path)));
     return;
   }
   if (!practiceReady.has(path)) {
@@ -5177,7 +5192,7 @@ function drawDeckBoxes() {
   // course (or top folder) → its boxes
   const courses = new Map<string, { name: string; boxes: Map<string, DeckBox> }>();
   for (const place of places.filter((place) => !place.path.includes("/"))) courses.set(place.path, { name: place.name, boxes: new Map() });
-  courses.set("", { name: "Not in a course", boxes: new Map() });
+  courses.set(LOOSE, { name: "Not in a course", boxes: new Map() });
   let cardTotal = 0;
   let deckTotal = 0;
   // older lectures (from before Pro, or before flashcards) don't have one yet
@@ -5190,7 +5205,7 @@ function drawDeckBoxes() {
     }
     cardTotal += count;
     deckTotal++;
-    const course = courses.get(lecture.folder?.split("/")[0] ?? "") ?? courses.get("")!;
+    const course = courses.get(lecture.folder?.split("/")[0] ?? LOOSE) ?? courses.get(LOOSE)!;
     const key = lecture.folder ?? "";
     let box = course.boxes.get(key);
     if (!box) {
@@ -5215,7 +5230,6 @@ function drawDeckBoxes() {
 
   deckGroups.replaceChildren();
   const courseNames: [string, string][] = [];
-  let shownBoxes = 0;
   let found = 0;
   for (const [courseKey, course] of courses) {
     const boxes = [...course.boxes.values()].sort((a, b) => b.newest - a.newest);
@@ -5229,7 +5243,6 @@ function drawDeckBoxes() {
       const decks = box.decks.filter(({ lecture }) => matches(lecture)).sort((a, b) => b.lecture.recorded_at - a.lecture.recorded_at);
       if (decks.length === 0) continue;
       found += decks.length;
-      shownBoxes++;
       const cards = decks.reduce((sum, deck) => sum + deck.count, 0);
       const detail = `${countOf(decks.length, "deck")} · ${countOf(cards, "card")} · newest ${shortDate(decks[0].lecture)}`;
       // finding a deck opens every box with one in it
@@ -5252,24 +5265,22 @@ function drawDeckBoxes() {
     // made from every course, so it's under All only
     section.dataset.course = "*";
     const making = waiting.filter((lecture) => cardsMaking.has(lecture.path)).length;
-    const detail = making > 0 ? `${making} being made now` : "Make a deck from any of them";
+    const detail = making > 0 ? `${making} being made now` : waiting.some((lecture) => canMake(lecture.path)) ? "Make a deck from any of them" : "Making decks comes with Lecture Pro";
     // the ones being made show up front, so it's open while that's going on
     section.append(deckBoxElement("*no-deck", "No flashcards yet", detail, String(waiting.length), Boolean(finding) || making > 0 || open.has("*no-deck"), () => noDeckList(waiting)));
     deckGroups.append(section);
-    shownBoxes++;
   }
 
   if (finding && found === 0 && waiting.length === 0) deckGroups.append(makeText("p", "deck-none", `No deck's lecture is called anything like “${deckFind.value.trim()}”.`));
   deckBar.hidden = deckTotal + noDeck.length < 8;
-  const anyClosed = [...deckGroups.querySelectorAll(".topic-group-head")].some((head) => head.getAttribute("aria-expanded") === "false");
-  deckAll.textContent = anyClosed ? "Open all" : "Close all";
-  deckAll.hidden = Boolean(finding) || shownBoxes < 2;
   drawDeckFilter(courseNames);
   reviewBanner.hidden = deckTotal === 0;
   if (deckTotal > 0) drawReviewBanner();
   decksSummary.textContent =
     deckTotal === 0
-      ? "Lecture makes a deck from each lecture a few minutes after it's transcribed. They'll show up here."
+      ? proOn()
+        ? "Lecture makes a deck from each lecture a few minutes after it's transcribed. They'll show up here."
+        : "Lecture Pro makes a deck from each lecture. They'll show up here."
       : `${cardTotal} ${cardTotal === 1 ? "card" : "cards"} in ${deckTotal} ${deckTotal === 1 ? "deck" : "decks"}, made from your lectures.`;
 }
 
@@ -5332,9 +5343,25 @@ function openDeckBoxes() {
   return [...deckGroups.querySelectorAll<HTMLElement>(".topic-group-head[aria-expanded='true']")].map((head) => head.dataset.group ?? "");
 }
 
+// the boxes on show. with a course picked the other courses' boxes are still on the page, hidden
+function shownDeckHeads() {
+  return [...deckGroups.querySelectorAll<HTMLElement>(".deck-group:not([hidden]) .topic-group-head")];
+}
+
+function showDeckAll() {
+  const heads = shownDeckHeads();
+  deckAll.textContent = heads.some((head) => head.getAttribute("aria-expanded") === "false") ? "Open all" : "Close all";
+  deckAll.hidden = Boolean(deckFind.value.trim()) || heads.length < 2;
+}
+
 deckAll.addEventListener("click", () => {
-  const keys = [...deckGroups.querySelectorAll<HTMLElement>(".topic-group-head")].map((head) => head.dataset.group ?? "");
-  saveOpenDecks(new Set(deckAll.textContent === "Open all" ? keys : []));
+  const opening = deckAll.textContent === "Open all";
+  const keys = new Set(openDeckBoxes());
+  for (const head of shownDeckHeads()) {
+    if (opening) keys.add(head.dataset.group ?? "");
+    else keys.delete(head.dataset.group ?? "");
+  }
+  saveOpenDecks(keys);
   drawDeckBoxes();
 });
 
@@ -5359,6 +5386,10 @@ function noDeckList(lectures: LectureSummary[]) {
       when.classList.add("making");
       when.textContent = typeof making === "number" && making > 0 ? `Making flashcards… ${Math.round(making * 100)}%` : "Making flashcards…";
       item.append(words, cancelButton(() => cancelJob("cards", lecture.path)));
+    } else if (!canMake(lecture.path)) {
+      when.textContent = shortDate(lecture);
+      const free = (proStatus?.free_left ?? 0) > 0 && lecture.duration_ms > FREE_LONG_ENOUGH_MS;
+      item.append(words, free ? makeButton("Try Pro on it", "export-button", () => tryPro(lecture.path)) : makeButton("See the plans", "export-button", () => openPro()));
     } else {
       when.textContent = cardsTrouble.get(lecture.path) ?? shortDate(lecture);
       const make = makeButton("Make flashcards", "export-button", async () => {
@@ -5401,6 +5432,10 @@ function buildDeck(lecture: LectureSummary, count: number, making: number | stri
 const deckFilter = document.querySelector<HTMLElement>("#deck-filter")!;
 const reviewBanner = document.querySelector<HTMLButtonElement>("#review-banner")!;
 let deckCourse = "";
+// the pick for lectures that aren't in a course. it used to be "", the same as All, so its chip
+// lit up along with All and showed everything (Dec 22). a folder can't have a / in its name, so
+// this is never a real one (LOOSE in pro.rs)
+const LOOSE = "/loose";
 
 reviewBanner.addEventListener("click", () => startReview(reviewBanner.dataset.more === "true"));
 
@@ -5422,6 +5457,7 @@ function drawDeckFilter(courses: [string, string][]) {
   for (const section of deckGroups.querySelectorAll<HTMLElement>(".deck-group")) {
     section.hidden = deckCourse !== "" && section.dataset.course !== deckCourse;
   }
+  showDeckAll();
 }
 
 async function studyDeck(lecture: LectureSummary) {
@@ -5595,7 +5631,7 @@ async function drawReviewBanner() {
   const minutes = Math.max(1, Math.round((today * 20) / 60));
   const words = [`${countOf(today, "card")} today, about ${minutes} min`];
   if (set.exam) words.push(examLine(set.exam));
-  else if (set.waiting > 0) words.push(`${set.waiting} more wait for the next days`);
+  else if (set.waiting > 0) words.push(`${set.waiting} more ${set.waiting === 1 ? "waits" : "wait"} for the next days`);
   detail.textContent = words.join(". ");
 }
 
@@ -5656,7 +5692,7 @@ function drawReview() {
     if (which === "front") label = card.missed ? "You missed this last time" : card.new ? "New card" : card.mine ? "Your card" : "Question";
     const text = document.createElement("div");
     text.className = "flashcard-text";
-    text.append(...cardText(which === "front" ? card.front : card.back));
+    text.append(...cardText(which === "front" ? card.front : card.back, card.path));
     face.append(makeText("span", "flashcard-side", label), text, makeText("span", "flashcard-hint", "Click or press Space to flip"));
     return face;
   };
@@ -5802,7 +5838,7 @@ document.addEventListener("keydown", (event) => {
 });
 
 document.addEventListener("keydown", (event) => {
-  if (page !== "cards" || !studying || event.metaKey || event.ctrlKey || event.altKey) return;
+  if (page !== "cards" || !studying || event.metaKey || event.ctrlKey || event.altKey || document.querySelector("dialog[open]")) return;
   const flashcard = cardsBody.querySelector<HTMLButtonElement>(".flashcard");
   if (!flashcard) return;
   const target = event.target as HTMLElement;
@@ -6577,6 +6613,7 @@ function buildPlace(place: Place, lectures: LectureSummary[]) {
         return;
       }
       await invoke("delete_place", { path: place.path });
+      followPlace(place.path, parentOf(place.path), true);
       closedFolders.delete(place.path);
       saveClosedFolders();
       // its lectures moved up a level, so the open one's path changed
@@ -6627,8 +6664,22 @@ function whyPlaceIsBusy(place: string) {
   return null;
 }
 
+// a renamed, moved or removed folder: what's in progress on the lectures inside follows them.
+// into: where they are now (null is the top). removing a folder drops everything in it, its
+// sections' lectures too, right where the folder was
+function followPlace(old: string, into: string | null, removed = false) {
+  for (const { path } of allLectures) {
+    if (!lectureIsIn(path, old)) continue;
+    const at = path.lastIndexOf(`/${old}/`);
+    if (at < 0) continue;
+    const inside = removed ? fileOf(path) : path.slice(at + old.length + 2);
+    followMove(path, `${path.slice(0, at)}/${into ? `${into}/` : ""}${inside}`);
+  }
+}
+
 // a renamed or moved folder keeps being open or closed, and so do the folders inside it
 function renamePlaceInMemory(old: string, renamed: string) {
+  followPlace(old, renamed);
   for (const closed of [...closedFolders]) {
     if (closed === old || closed.startsWith(`${old}/`)) {
       closedFolders.delete(closed);
@@ -7337,7 +7388,7 @@ retranscribeButton.addEventListener("click", async () => {
     if (currentPath === path) showTranscript(path, transcript);
     if (showUnsure()) crossCheck(path);
     const seconds = Math.round((Date.now() - started) / 1000);
-    statusText.textContent = `Transcribed again in ${seconds}s. The old version is saved next to it as .before.json`;
+    statusText.textContent = `Transcribed again in ${tookWords(seconds)}. The old version is saved next to it as .before.json`;
     await refreshLectureList();
   } catch (error) {
     transcribingLabel = "";
@@ -7391,6 +7442,10 @@ function followMove(from: string, to: string) {
       set.add(now);
     }
   }
+  // a test or a review you're partway through keeps finding its lectures
+  const inHand = [...(testRun?.questions ?? []), ...(testRun?.exam ?? []), ...testExamMoments, ...(reviewRun?.cards ?? [])];
+  for (const each of inHand) if (each.path === from) each.path = to;
+  if (testLecture === from) testLecture = to;
   if (from in nameSuggestions) {
     nameSuggestions[to] = nameSuggestions[from];
     delete nameSuggestions[from];
@@ -7432,6 +7487,11 @@ async function doneWith(path: string): Promise<string> {
   }
 }
 
+// "48 seconds", "6 min 12 s"
+function tookWords(seconds: number) {
+  return seconds < 60 ? countOf(seconds, "second") : `${Math.floor(seconds / 60)} min${seconds % 60 ? ` ${seconds % 60} s` : ""}`;
+}
+
 async function transcribe(path: string, marks: number[], totalMs: number) {
   busyLectures.add(path);
   statusText.textContent = "Transcribing...";
@@ -7445,7 +7505,7 @@ async function transcribe(path: string, marks: number[], totalMs: number) {
   try {
     const transcript = await invoke<Transcript>("transcribe", { path, marks });
     const seconds = Math.round((Date.now() - started) / 1000);
-    statusText.textContent = `Transcribed in ${seconds}s`;
+    statusText.textContent = `Transcribed in ${tookWords(seconds)}`;
     showTranscript(path, transcript);
     if (segments.length > 0 && page === "record") setPage("lectures");
     if (showUnsure()) crossCheck(path);
@@ -8759,6 +8819,8 @@ const prepareTestButton = document.querySelector<HTMLButtonElement>("#prepare-te
 const testNote = document.querySelector<HTMLElement>("#test-note")!;
 const TEST_NOTE = testNote.textContent ?? "";
 const TEST_KINDS: TestKind[] = ["choice", "short", "truefalse"];
+// "Pick at least one kind of question" goes away once you do
+for (const box of testKindBoxes) box.addEventListener("change", () => showTestReadiness());
 
 // the lectures to make a test from, in a box for each section like 7.4 (newest first), for one
 // course at a time. a course gets dozens of lectures over a semester, too many for one list
@@ -8826,14 +8888,14 @@ function lectureSections(lectures: LectureSummary[], course: string): LectureSec
   return [...sections.values()];
 }
 
-function openTests(cover: TestCover, lecturePath?: string) {
+// course: the one to pick lectures from. without it, the course with the next exam
+function openTests(cover: TestCover, lecturePath?: string, course: string | null = null) {
   testCover = cover;
   if (lecturePath) {
     testLecture = lecturePath;
     testCourse = courseFolderOf(lecturePath);
   } else if (cover === "exam") {
-    // the course with the next exam
-    testCourse = null;
+    testCourse = course;
   }
   // asking for a new test from somewhere else goes to the setup, not the old results
   showingResults = false;
@@ -9179,8 +9241,9 @@ function showTestReadiness() {
   const making = picked.filter((path) => practiceMaking.has(path));
   makeTestButton.disabled = proNames ? ready.length === 0 : false;
   prepareTestButton.hidden = !proNames || missing.length === 0;
-  const locked = missing.length > 0 && !missing.some(canMake);
-  prepareTestButton.textContent = locked ? "See the plans" : `Get ${missing.length === 1 ? "1 lecture" : `${missing.length} lectures`} ready`;
+  const canGet = missing.filter(canMake).length;
+  const locked = missing.length > 0 && canGet === 0;
+  prepareTestButton.textContent = locked ? "See the plans" : `Get ${countOf(canGet, "lecture")} ready`;
   if (!proNames) {
     testNote.textContent = "Practice tests come with Lecture Pro.";
   } else if (picked.length === 0) {
@@ -9206,6 +9269,7 @@ async function prepareTests(picked: string[]) {
     return;
   }
   for (const path of paths) {
+    cancelling.delete(jobKey("practice", path));
     practiceTrouble.delete(path);
     practiceMaking.set(path, "soon");
   }
@@ -9252,8 +9316,12 @@ makeTestButton.addEventListener("click", async () => {
       testNote.textContent = "No questions of those kinds in these lectures. Try ticking another kind.";
       return;
     }
-    // the ones that weren't ready get made for next time
-    const missing = picked.filter((path) => practiceReady.get(path) == null && !practiceMaking.has(path));
+    if (testRun && testRun.questions.length < count) {
+      showToast(`These lectures only have ${countOf(testRun.questions.length, "question")} of the kinds you picked, so that's how long this test is`, 6000);
+    }
+    // the ones that weren't ready get made for next time (not the ones that need Pro, that
+    // would open the plans on top of the test)
+    const missing = picked.filter((path) => practiceReady.get(path) == null && !practiceMaking.has(path) && canMake(path));
     if (missing.length > 0) prepareTests(missing);
     drawTests();
   } catch (error) {
@@ -9515,7 +9583,7 @@ function drawTestRun() {
   if (testIsAboutExam(question, run)) card.append(makeText("span", "test-exam-tag", "Your professor talked about this for the exam"));
   const words = document.createElement("h2");
   words.className = "test-question";
-  words.append(...noteText(question.question));
+  words.append(...noteText(question.question, question.path));
   card.append(words);
 
   const pick = (value: string) => {
@@ -9538,7 +9606,7 @@ function drawTestRun() {
       const letter = question.kind === "choice" ? "ABCDE"[index] : option === "true" ? "T" : "F";
       button.append(makeText("span", "test-letter", letter));
       const text = document.createElement("span");
-      if (question.kind === "choice") text.append(...noteText(option));
+      if (question.kind === "choice") text.append(...noteText(option, question.path));
       else text.textContent = option === "true" ? "True" : "False";
       button.append(text);
       if (answer.checked) {
@@ -9557,7 +9625,7 @@ function drawTestRun() {
       key.className = "test-key";
       key.append(makeText("span", "test-key-label", "The answer"));
       const keyWords = document.createElement("span");
-      keyWords.append(...cardText(question.answer));
+      keyWords.append(...cardText(question.answer, question.path));
       key.append(keyWords);
       card.append(key);
     }
@@ -9575,7 +9643,7 @@ function drawTestRun() {
     }
     if (question.why) {
       const why = document.createElement("span");
-      why.append(...noteText(question.why));
+      why.append(...noteText(question.why, question.path));
       verdict.append(why);
     }
     const hear = hearItButton(question);
@@ -9787,12 +9855,12 @@ function drawTestResults(): void {
       text.className = "test-missed-words";
       const asked = document.createElement("span");
       asked.className = "test-missed-question";
-      asked.append(...noteText(question.question));
+      asked.append(...noteText(question.question, question.path));
       const fix = document.createElement("span");
       fix.className = "test-missed-fix";
       const show = (value: string) => (question.kind === "truefalse" ? (value === "true" ? "true" : "false") : value);
       if (question.kind === "short") {
-        fix.append("The answer: ", ...noteText(question.answer));
+        fix.append("The answer: ", ...noteText(question.answer, question.path));
       } else {
         fix.append("You said ", ...noteText(show(answer.picked ?? "")), ". It's ", ...noteText(show(question.answer)), ".");
       }
@@ -9811,6 +9879,7 @@ function drawTestResults(): void {
 
 listen<[string, number]>("practice-progress", (event) => {
   const [path, progress] = event.payload;
+  if (cancelling.has(jobKey("practice", path))) return;
   practiceMaking.set(path, progress);
   if (page === "tests" && !testRun) showTestReadiness();
   if (page === "focus") showFocusWaiting();
@@ -9819,6 +9888,7 @@ listen<[string, number]>("practice-progress", (event) => {
 
 listen<[string, string]>("practice-waiting", (event) => {
   const [path, why] = event.payload;
+  if (cancelling.has(jobKey("practice", path))) return;
   practiceMaking.set(path, why);
   if (page === "tests" && !testRun) showTestReadiness();
   if (page === "focus") showFocusWaiting();
@@ -9827,6 +9897,7 @@ listen<[string, string]>("practice-waiting", (event) => {
 
 listen<string>("practice-ready", async (event) => {
   const path = event.payload;
+  cancelling.delete(jobKey("practice", path));
   practiceMaking.delete(path);
   practiceTrouble.delete(path);
   await loadPracticeReady([path]);
@@ -9862,6 +9933,7 @@ listen<[string, string]>("topics-stopped", (event) => {
 
 listen<[string, string]>("practice-stopped", (event) => {
   const [path, why] = event.payload;
+  cancelling.delete(jobKey("practice", path));
   practiceMaking.delete(path);
   if (why) practiceTrouble.set(path, why);
   if (page === "tests" && !testRun) showTestReadiness();
@@ -9950,9 +10022,9 @@ function showFocusWaiting() {
   const shown = focusShown;
   if (!shown) return;
   // getting practice questions ready makes the topics too, first
-  const finding = (path: string) => topicsMaking.has(path) || practiceMaking.has(path);
-  const making = shown.waiting.filter(finding);
-  const missing = shown.waiting.filter((path) => !finding(path) && !practiceTrouble.has(path));
+  const beingFound = (path: string) => topicsMaking.has(path) || practiceMaking.has(path);
+  const making = shown.waiting.filter(beingFound);
+  const missing = shown.waiting.filter((path) => !beingFound(path) && !practiceTrouble.has(path));
   focusWaiting.hidden = making.length === 0 && missing.length === 0;
   if (making.length > 0) {
     focusWaiting.replaceChildren(
@@ -9965,10 +10037,10 @@ function showFocusWaiting() {
       makeButton("See the plans", "study-button", () => openPro()),
     );
   } else if (missing.length > 0) {
+    const finding = missing.filter(canMake);
     focusWaiting.replaceChildren(
-      makeText("span", "", `${missing.length === 1 ? "1 lecture doesn't" : `${missing.length} lectures don't`} have topics yet.`),
-      makeButton(`Find ${missing.length === 1 ? "its" : "their"} topics`, "study-button", () => {
-        const finding = missing.filter(canMake);
+      makeText("span", "", `${finding.length === 1 ? "1 lecture doesn't" : `${finding.length} lectures don't`} have topics yet.`),
+      makeButton(`Find ${finding.length === 1 ? "its" : "their"} topics`, "study-button", () => {
         for (const path of finding) topicsMaking.set(path, "soon");
         showFocusWaiting();
         // just the topics first, about a minute a lecture. the practice questions come after
@@ -10390,7 +10462,7 @@ type AskPlan =
 
 const MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
 // words that say "lectures" without saying which
-const FILLER = new Set(["my", "the", "all", "of", "lecture", "lectures", "class", "classes", "recording", "recordings", "video", "videos", "ones", "one", "every", "each", "please", "from", "in"]);
+const FILLER = new Set(["my", "the", "all", "of", "lecture", "lectures", "class", "classes", "recording", "recordings", "video", "videos", "ones", "one", "every", "each", "please", "from", "in", "that", "those", "these", "are", "were", "recorded", "i", "have", "called", "named"]);
 
 function plainWords(text: string) {
   return text.toLowerCase().replace(/[“”"'’]/g, "").replace(/\s+/g, " ").trim();
@@ -10399,7 +10471,8 @@ function plainWords(text: string) {
 // the start of a month you named, the last time it came around (October in December is this
 // year's, October in March is last year's)
 function monthStart(name: string) {
-  const month = MONTHS.findIndex((full) => full.startsWith(name.slice(0, 3)));
+  // the whole word has to fit: going by three letters, "marketing" was March
+  const month = name.length < 3 ? -1 : MONTHS.findIndex((full) => full.startsWith(name === "sept" ? "sep" : name));
   if (month < 0) return null;
   const now = new Date();
   const year = month > now.getMonth() ? now.getFullYear() - 1 : now.getFullYear();
@@ -10427,16 +10500,20 @@ function inPlace(lecture: LectureSummary, place: Place) {
 }
 
 // which lectures "my 7.4 lectures", "lectures from before October", "untitled ones" means.
-// null when it doesn't say which (so nothing happens to all of them by accident)
-function lecturesMeant(which: string): LectureSummary[] | null {
+// null when it doesn't say which (so nothing happens to all of them by accident).
+// strict: for deleting, where a word it can't place means it asks instead of guessing
+function lecturesMeant(which: string, strict = false): LectureSummary[] | null {
   let words = plainWords(which);
+  // "my 7.4 lectures except V1" used to be all of them, V1 too
+  if (/\b(except|excluding|but not|besides|other than|apart from|not)\b/.test(words)) return null;
   if (meansOpenLecture(words)) {
     const open = lectureOnScreen();
     return open ? [open] : [];
   }
   let chosen = [...allLectures];
   let said = false;
-  const dates = words.match(/\b(before|until|older than|after|since|in|from|during)\s+([a-z]+)\b/);
+  // "from before October" is before it, so the from is skipped
+  const dates = [...words.matchAll(/\b(?:from\s+)?(before|until|older than|after|since|in|from|during)\s+([a-z]+)\b/g)].find((found) => monthStart(found[2]));
   const month = dates ? monthStart(dates[2]) : null;
   if (dates && month) {
     const start = month.getTime() / 1000;
@@ -10451,12 +10528,24 @@ function lecturesMeant(which: string): LectureSummary[] | null {
     words = words.replace(dates[0], " ");
     said = true;
   }
-  const day = 86_400;
-  const now = Date.now() / 1000;
-  const recent: [RegExp, number][] = [[/\btoday\b/, day], [/\bthis week\b|\blast 7 days\b/, 7 * day], [/\blast week\b|\bpast (?:2|two) weeks\b/, 14 * day]];
-  for (const [pattern, within] of recent) {
+  // days by the calendar, weeks from Monday. "last week" used to be the past 14 days, so it took
+  // this week's lectures too
+  const midnight = (daysAgo: number) => {
+    const date = new Date();
+    return new Date(date.getFullYear(), date.getMonth(), date.getDate() - daysAgo).getTime() / 1000;
+  };
+  const sinceMonday = (new Date().getDay() + 6) % 7;
+  const recent: [RegExp, number, number][] = [
+    [/\btodays?\b/, midnight(0), Infinity],
+    [/\byesterdays?\b/, midnight(1), midnight(0)],
+    [/\bthis weeks?\b/, midnight(sinceMonday), Infinity],
+    [/\blast weeks?\b/, midnight(sinceMonday + 7), midnight(sinceMonday)],
+    [/\b(?:last|past) (?:7|seven) days\b|\bpast week\b/, midnight(7), Infinity],
+    [/\b(?:last|past) (?:2|two) weeks\b/, midnight(14), Infinity],
+  ];
+  for (const [pattern, from, to] of recent) {
     if (!pattern.test(words)) continue;
-    chosen = chosen.filter((lecture) => now - lecture.recorded_at <= within);
+    chosen = chosen.filter((lecture) => lecture.recorded_at >= from && lecture.recorded_at < to);
     words = words.replace(pattern, " ");
     said = true;
   }
@@ -10479,6 +10568,7 @@ function lecturesMeant(which: string): LectureSummary[] | null {
     // what's left is part of a lecture's name, like "6.1.v2"
     const byName = chosen.filter((lecture) => plainWords(lectureName(lecture)).includes(rest));
     if (byName.length === 0 && !said) return [];
+    if (byName.length === 0 && strict) return null;
     if (byName.length > 0) chosen = byName;
     said = true;
   }
@@ -10598,8 +10688,8 @@ function understand(asked: string): AskPlan {
     if (meansOpenLecture(match[1]) && !lectureOnScreen()) {
       return { kind: "unsure", words: "Open the lecture you want to delete first, or say its name." };
     }
-    const lectures = lecturesMeant(match[1]);
-    if (!lectures) return { kind: "unsure", words: "Which lectures? Try “delete lectures from before October”." };
+    const lectures = lecturesMeant(match[1], true);
+    if (!lectures) return { kind: "unsure", words: "I'm not sure which ones you mean, so nothing was deleted. Try “delete lectures from before October”, or a lecture's name." };
     return { kind: "delete", lectures };
   }
   if ((match = lower.match(/practice (?:test|exam|quiz)(?:\s+(?:for|on|about|from|over)\s+(.+))?/))) {
@@ -10730,8 +10820,7 @@ function showPlan(plan: AskPlan, text: string) {
         buttons(makeButton("Set it up", "study-button primary", () => {
           assistant.close();
           if (plan.lecture) return openTests("one", plan.lecture.path);
-          if (plan.course) testCourse = plan.course;
-          openTests("exam");
+          openTests("exam", undefined, plan.course);
         }), cancel()),
       );
     }
@@ -10818,7 +10907,7 @@ function showCheck() {
   const asked = target.kind === "card" ? target.card.front : target.question.question;
   const what = target.kind === "card" ? "card" : "question";
   const title = makeText("p", "ask-title", `Checking the ${what}: `);
-  title.append(...cardText(asked));
+  title.append(...cardText(asked, target.path));
   const status = makeText("p", "assistant-later", "Working it out again on its own, then comparing it with the answer…");
   showAnswer(title, status);
   startCheck(target, (state) => {
@@ -10939,8 +11028,8 @@ async function doMove(lectures: LectureSummary[], to: Place) {
   saveClosedFolders();
   await refreshLectureList();
   const parts = askLines(
-    `Moved ${countOf(moved, "lecture")} to ${placeLabel(to.path)}.`,
-    [later > 0 ? `${countOf(later, "more")} will move when ${later === 1 ? "it's" : "they're"} done transcribing.` : "", ...failed].filter(Boolean).join(" ") || undefined,
+    moved === 0 ? "Nothing moved yet." : `Moved ${countOf(moved, "lecture")} to ${placeLabel(to.path)}.`,
+    [later > 0 ? `${moved > 0 ? `${later} more` : countOf(later, "lecture")} will move when ${later === 1 ? "it's" : "they're"} done transcribing.` : "", ...failed].filter(Boolean).join(" ") || undefined,
   );
   if (back.size > 0) {
     parts.push(
@@ -10980,7 +11069,7 @@ async function doDelete(lectures: LectureSummary[]) {
   await refreshLectureList();
   showAnswer(
     ...askLines(
-      `Moved ${countOf(deleted, "lecture")} to the Trash. You can put ${deleted === 1 ? "it" : "them"} back from the Trash in Finder.`,
+      deleted === 0 ? "Nothing was deleted." : `Moved ${countOf(deleted, "lecture")} to the Trash. You can put ${deleted === 1 ? "it" : "them"} back from the Trash in Finder.`,
       skipped.length > 0 ? `Left alone, still transcribing or couldn't be moved: ${skipped.join(", ")}.` : undefined,
     ),
   );
