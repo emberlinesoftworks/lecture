@@ -5521,6 +5521,11 @@ function reviewDay() {
   return { today: Math.floor(start.getTime() / 1000), until: Math.floor(end.getTime() / 1000) - 1 };
 }
 
+// another round after today's is only what's left, so with 10 waiting it says "Do 10 more"
+function moreRound(set: ReviewSet) {
+  return Math.min(reviewLimit(), set.waiting);
+}
+
 // more: you finished today's and asked for more, so the limit goes up by one more round
 function loadReview(course: string, more = 0) {
   const now = new Date();
@@ -5577,7 +5582,7 @@ async function drawReviewBanner() {
   reviewBanner.disabled = today === 0 && !more;
   reviewBanner.dataset.more = String(more);
   go.hidden = today === 0 && !more;
-  go.textContent = more ? `Do ${reviewLimit()} more` : "Review";
+  go.textContent = more ? `Do ${moreRound(set)} more` : "Review";
   if (today === 0) {
     title.textContent = set.done > 0 ? "Done for today" : "All caught up";
     if (more) detail.textContent = `${set.waiting} more can wait for the next days, or do some now`;
@@ -5602,6 +5607,8 @@ async function startReview(more = false) {
     const first = await loadReview(deckCourse);
     // the limit raised by what you've done today: room for one more round
     set = more && first.cards.length === 0 ? await loadReview(deckCourse, first.done) : first;
+    // just as many as the button said. brand new cards come last, they can wait for tomorrow
+    if (set !== first && first.waiting > 0) set = { ...set, cards: set.cards.slice(0, moreRound(first)) };
   } catch (error) {
     showToast(String(error), 5000);
     return;
@@ -5765,7 +5772,7 @@ function drawReviewDone(run: ReviewRun) {
   loadReview(deckCourse)
     .then((left) => {
       if (reviewRun !== run || left.cards.length > 0 || left.waiting === 0) return;
-      buttons.prepend(makeButton(`Do ${reviewLimit()} more`, "study-button", () => startReview(true)));
+      buttons.prepend(makeButton(`Do ${moreRound(left)} more`, "study-button", () => startReview(true)));
       done.querySelector(".test-tab-words")?.append(` ${left.waiting} more can wait for the next days.`);
     })
     .catch(() => {});
