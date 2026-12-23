@@ -11378,7 +11378,7 @@ const proKeyInput = document.querySelector<HTMLInputElement>("#pro-key-input")!;
 type PlanCard = { plan: Plan; price: number; early?: number; about: string };
 const PLANS: PlanCard[] = [
   { plan: "forever", price: 49, early: 39, about: "Pay once. Every Lecture update and new feature included." },
-  { plan: "year", price: 29, about: "12 months of Pro" },
+  { plan: "year", price: 34, about: "12 months of Pro" },
   { plan: "semester", price: 24, about: "5 months of Pro" },
 ];
 const EARLY_WORDS = "Early price for the first 200 people or the first 60 days, whichever comes first.";
