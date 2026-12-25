@@ -338,6 +338,41 @@ pub fn move_lecture(wav_path: &Path, to_folder: &Path) -> Result<PathBuf, String
     Ok(new_path)
 }
 
+// where a recording is now: still there, or in whatever folder it's been moved to since. file names
+// are unique in the whole library. none if it was deleted
+pub fn where_is(root: &Path, wav_path: &Path) -> Option<PathBuf> {
+    if wav_path.is_file() {
+        return Some(wav_path.to_path_buf());
+    }
+    let name = wav_path.file_name()?;
+    std::iter::once(root.to_path_buf()).chain(folders_inside(root)).map(|folder| folder.join(name)).find(|found| found.is_file())
+}
+
+// the same bytes in both. different sizes settles it without opening them, and the rest is read a
+// piece at a time, so a course full of big slide PDFs never has to fit in memory
+pub fn same_file(a: impl AsRef<Path>, b: impl AsRef<Path>) -> bool {
+    let same = || -> std::io::Result<bool> {
+        let (mut a, mut b) = (fs::File::open(&a)?, fs::File::open(&b)?);
+        let size = a.metadata()?.len();
+        if size != b.metadata()?.len() {
+            return Ok(false);
+        }
+        let (mut from_a, mut from_b) = (vec![0; 64 * 1024], vec![0; 64 * 1024]);
+        let mut left = size;
+        while left > 0 {
+            let piece = left.min(from_a.len() as u64) as usize;
+            std::io::Read::read_exact(&mut a, &mut from_a[..piece])?;
+            std::io::Read::read_exact(&mut b, &mut from_b[..piece])?;
+            if from_a[..piece] != from_b[..piece] {
+                return Ok(false);
+            }
+            left -= piece as u64;
+        }
+        Ok(true)
+    };
+    same().unwrap_or(false)
+}
+
 // --- courses and folders ---
 // both are real folders inside Documents/Lecture, so Finder shows the same thing the app does.
 // a course is a folder with a .course.json in it (its subject and words). courses only sit at
@@ -1280,6 +1315,39 @@ mod tests {
         set_not_exam(&wav, 0, false).unwrap();
         assert!(export().contains("## About the exam"));
         assert!(set_not_exam(&wav, 5, true).is_err());
+        fs::remove_dir_all(folder).ok();
+    }
+
+    #[test]
+    fn finds_a_lecture_thats_been_moved() {
+        let root = empty_folder("where-is");
+        let inside = root.join("Calculus 2/Unit 6");
+        fs::create_dir_all(&inside).unwrap();
+        let old = root.join("lecture-1700000000.wav");
+        fs::write(&old, b"").unwrap();
+        assert_eq!(where_is(&root, &old).as_ref(), Some(&old));
+        let new = move_lecture(&old, &inside).unwrap();
+        assert_eq!(where_is(&root, &old), Some(new.clone()));
+        fs::remove_file(new).unwrap();
+        assert_eq!(where_is(&root, &old), None);
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn same_file_compares_what_is_in_them() {
+        let folder = empty_folder("same-file");
+        let write = |name: &str, last: u8| {
+            let mut bytes = vec![7u8; 200_000];
+            bytes.push(last);
+            fs::write(folder.join(name), bytes).unwrap();
+            folder.join(name)
+        };
+        let (a, b, c) = (write("a", 1), write("b", 1), write("c", 2));
+        assert!(same_file(&a, &b));
+        assert!(!same_file(&a, &c));
+        fs::write(&b, b"short").unwrap();
+        assert!(!same_file(&a, &b));
+        assert!(!same_file(&a, folder.join("not there")));
         fs::remove_dir_all(folder).ok();
     }
 

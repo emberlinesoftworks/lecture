@@ -1467,7 +1467,7 @@ function openLineMenu(anchor: HTMLElement, index: number) {
       closeFixPopup();
       setNotExam(index, false);
     });
-  } else if (shownExamNotes.some((note) => note.first_line === index)) {
+  } else if (shownExamNotes.some((note) => index >= note.first_line && index <= note.last_line)) {
     item("Not about the exam", () => {
       closeFixPopup();
       setNotExam(index, true);

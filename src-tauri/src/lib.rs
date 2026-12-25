@@ -498,15 +498,6 @@ async fn retranscribe(app: tauri::AppHandle, path: String) -> Result<Transcript,
     }
 
     let wav_path = lecture_file(&app, &path)?;
-    let marks: Vec<u64> = std::fs::read_to_string(wav_path.with_extension("marks.json"))
-        .ok()
-        .and_then(|json| serde_json::from_str(&json).ok())
-        .unwrap_or_default();
-
-    // keep the name you gave it, and the class date you set
-    let old = lectures::load_transcript(&wav_path).ok();
-    let title = old.as_ref().and_then(|old| old.title.clone());
-    let class_date = old.and_then(|old| old.class_date);
 
     // nothing on disk changes until whisper is done, so Cancel (or an error) leaves the
     // lecture exactly how it was, its old .before.json included
@@ -521,6 +512,19 @@ async fn retranscribe(app: tauri::AppHandle, path: String) -> Result<Transcript,
     let _ = app.emit("file-transcribing", false);
     let lines = lines.map_err(|e| e.to_string())??;
 
+    // that took minutes. it could have been moved, renamed or given another date meanwhile, so
+    // all of that is looked up now and not before
+    let _files = files_lock();
+    let wav_path = lectures::where_is(&lecture_folder(&app)?, &wav_path).ok_or("This lecture isn't there anymore")?;
+    let marks: Vec<u64> = std::fs::read_to_string(wav_path.with_extension("marks.json"))
+        .ok()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+    // keep the name you gave it, and the class date you set
+    let old = lectures::load_transcript(&wav_path).ok();
+    let title = old.as_ref().and_then(|old| old.title.clone());
+    let class_date = old.and_then(|old| old.class_date);
+
     let mut transcript = make_transcript(&wav_path, title, lines, &marks);
     transcript.class_date = class_date;
     let transcript_path = wav_path.with_extension("json");
@@ -528,7 +532,7 @@ async fn retranscribe(app: tauri::AppHandle, path: String) -> Result<Transcript,
         std::fs::copy(&transcript_path, wav_path.with_extension("before.json")).map_err(|e| e.to_string())?;
     }
     save_transcript(&wav_path, &transcript)?;
-    let _ = app.emit("lecture-transcribed", &path);
+    let _ = app.emit("lecture-transcribed", wav_path.display().to_string());
     Ok(transcript)
 }
 
@@ -571,7 +575,8 @@ struct SharedSlides {
     recorded_at: u64,
 }
 
-#[tauri::command]
+// off the window's thread, since it may have to read a few PDFs
+#[tauri::command(async)]
 fn slides_nearby(app: tauri::AppHandle, path: String) -> Result<Vec<SlidesNearby>, String> {
     let wav_path = lecture_file(&app, &path)?;
     let folder = wav_path.parent().map(std::path::Path::to_path_buf);
@@ -592,15 +597,15 @@ fn slides_nearby(app: tauri::AppHandle, path: String) -> Result<Vec<SlidesNearby
         .collect();
     nearby.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.recorded_at.cmp(&a.1.recorded_at)));
     // a section's videos usually all got the same notes, so the same PDF is one choice, not three
-    let mut choices: Vec<(Vec<u8>, SlidesNearby)> = Vec::new();
+    let mut choices: Vec<SlidesNearby> = Vec::new();
     for (_, lecture) in nearby {
-        let Ok(pdf) = std::fs::read(&lecture.slides) else { continue };
-        match choices.iter_mut().find(|(seen, _)| *seen == pdf) {
-            Some((_, first)) => first.also.push(SharedSlides { path: lecture.path, title: lecture.title, recorded_at: lecture.recorded_at }),
-            None => choices.push((pdf, lecture)),
+        match choices.iter_mut().find(|first| lectures::same_file(&first.slides, &lecture.slides)) {
+            Some(first) => first.also.push(SharedSlides { path: lecture.path, title: lecture.title, recorded_at: lecture.recorded_at }),
+            None => choices.push(lecture),
         }
     }
-    Ok(choices.into_iter().map(|(_, lecture)| lecture).take(4).collect())
+    choices.truncate(4);
+    Ok(choices)
 }
 
 // a PDF picked with Add slides: the window only has its bytes, so they come as the raw body,
