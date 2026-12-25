@@ -28,10 +28,9 @@ pub struct ExamNote {
 }
 
 // words that mean the exam itself ("the final" on its own is left out, it's usually "the final answer")
-const EXAM_WORDS: [&str; 12] = [
+const EXAM_WORDS: [&str; 11] = [
     "exam",
     "midterm",
-    "quiz",
     "next test",
     "last test",
     "the test",
@@ -41,6 +40,45 @@ const EXAM_WORDS: [&str; 12] = [
     "test four",
     "test three",
     "on the test",
+];
+
+// a quiz can be anything: "you have multiple choice quiz as well" was someone going through what's
+// on their website (Dec 24). it only counts said like one you have to take, or with a day
+const A_QUIZ: [&str; 10] = [
+    "next quiz",
+    "the quiz",
+    "our quiz",
+    "your quiz",
+    "this quiz",
+    "have a quiz",
+    "be a quiz",
+    "getting a quiz",
+    "pop quiz",
+    "first quiz",
+];
+const QUIZ_DAYS: [&str; 10] =
+    ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "tomorrow", "next week", "next class"];
+
+// an exam that's over, like "on the last exam, a lot of you missed this"
+const BEFORE: [&str; 2] = ["last", "previous"];
+const EXAMS: [&str; 5] = ["exam", "test", "quiz", "midterm", "one"];
+const GRADED: [&str; 8] = [
+    "graded your exam",
+    "graded your test",
+    "graded the exam",
+    "graded the test",
+    "graded exam",
+    "average on the exam",
+    "average on the test",
+    "average on the last",
+];
+const WAS: [&str; 14] =
+    ["was", "were", "did", "had", "saw", "got", "gave", "took", "missed", "lost", "forgot", "struggled", "asked", "went"];
+// anything that could be about the next one keeps it. one extra line is annoying, missing "this
+// will be on the exam" is a lot worse. "similar to the last exam" is a hint too
+const COULD_BE_NEXT: [&str; 26] = [
+    "will", "you'll", "it'll", "we'll", "i'll", "there'll", "that'll", "going to", "gonna", "next", "upcoming", "final", "study", "review",
+    "similar", "like", "same", "again", "expect", "ready", "cumulative", "moved", "postponed", "canceled", "pushed", "be on",
 ];
 
 // "test" in math, not an exam
@@ -133,7 +171,25 @@ fn about_the_exam(text: &str) -> bool {
     for math in MATH_TESTS {
         said = said.replace(&format!(" {math} "), " ");
     }
-    EXAM_WORDS.iter().any(|word| says(&said, word))
+    EXAM_WORDS.iter().any(|word| says(&said, word)) || about_a_quiz(&said)
+}
+
+// said: from said(), like the rest of the line
+fn about_a_quiz(said: &str) -> bool {
+    A_QUIZ.iter().any(|phrase| says(said, phrase)) || (says(said, "quiz") && QUIZ_DAYS.iter().any(|day| says(said, day)))
+}
+
+// clearly about an exam that already happened, and nothing in it could be about the next one
+fn already_happened(text: &str) -> bool {
+    if mentions(text, &COULD_BE_NEXT) || mentions(text, &DATES) || not_on_exam(text) {
+        return false;
+    }
+    let words = said(text);
+    if GRADED.iter().any(|phrase| says(&words, phrase)) {
+        return true;
+    }
+    let names_it = |before: &str| EXAMS.iter().any(|exam| says(&words, &format!("{before} {exam}")));
+    names_it(BEFORE[1]) || (names_it(BEFORE[0]) && mentions(text, &WAS))
 }
 
 fn not_on_exam(text: &str) -> bool {
@@ -227,7 +283,8 @@ fn exam_part(text: &str) -> String {
         let mut windows: Vec<(usize, usize)> = Vec::new();
         for i in 0..words.len() {
             let near = words[i..(i + 3).min(words.len())].join(" ");
-            if about_the_exam(&near) {
+            // the day can be further away than this, so the quiz itself is enough here
+            if about_the_exam(&near) || (says(&said(&near), "quiz") && about_a_quiz(&said(sentence))) {
                 let window = (i.saturating_sub(14), (i + 16).min(words.len()));
                 match windows.last_mut() {
                     Some(last) if window.0 <= last.1 => last.1 = last.1.max(window.1),
@@ -252,10 +309,16 @@ fn exam_part(text: &str) -> String {
     }
 }
 
+// the words of a note, without lines in the middle of it you hid or said aren't about the exam
+pub fn said_in(lines: &[Segment], note: &ExamNote) -> String {
+    let shown = lines[note.first_line..=note.last_line].iter().filter(|line| !line.hidden && !line.not_exam);
+    shown.map(|line| line.text.as_str()).collect::<Vec<_>>().join(" ")
+}
+
 pub fn find(lines: &[Segment]) -> Vec<ExamNote> {
     let mut notes: Vec<ExamNote> = Vec::new();
     for (index, line) in lines.iter().enumerate() {
-        if line.hidden || !about_the_exam(&line.text) {
+        if line.hidden || line.not_exam || !about_the_exam(&line.text) || already_happened(&line.text) {
             continue;
         }
         let not_on_exam = not_on_exam(&line.text);
@@ -280,8 +343,7 @@ pub fn find(lines: &[Segment]) -> Vec<ExamNote> {
     }
 
     for note in &mut notes {
-        let text: Vec<&str> = lines[note.first_line..=note.last_line].iter().map(|line| line.text.as_str()).collect();
-        let text = text.join(" ");
+        let text = said_in(lines, note);
         note.said = exam_part(&text);
         note.on_exam = !note.not_on_exam && mentions(&note.said, &ON_EXAM);
         note.date = mentions(&note.said, &DATES);
@@ -417,7 +479,7 @@ pub fn sorted_notes(lines: &[Segment], file: &str, lecture_day: &str, course: &C
     // lines you added yourself
     for (index, choice) in choices.iter().enumerate() {
         let Some(name) = choice.exam.as_ref().filter(|_| choice.added && !used[index] && usable(choice)) else { continue };
-        let Some(line) = lines.iter().position(|line| !line.hidden && choice.at_ms >= line.start_ms - CHOICE_SLACK_MS && choice.at_ms <= line.end_ms) else { continue };
+        let Some(line) = lines.iter().position(|line| !line.hidden && !line.not_exam && choice.at_ms >= line.start_ms - CHOICE_SLACK_MS && choice.at_ms <= line.end_ms) else { continue };
         let text = &lines[line].text;
         let name = your_exam(name, &course.exams).map_or(name.clone(), |exam| exam.name.clone());
         let note = ExamNote {
@@ -560,6 +622,62 @@ mod tests {
         assert!(not_on_exam("because it's not relevant to the exam."));
         assert!(not_on_exam("That will not be a part of your final exam, just a piece of the puzzle."));
         assert!(!not_on_exam("our next exam will be the tuesday following the break"));
+    }
+
+    #[test]
+    fn a_quiz_on_a_website_isnt_your_quiz() {
+        for text in ["You have multiple choice quiz as well.", "There's two video quizzes on that.", "You may like a quiz site."] {
+            assert!(find(&[line(text)]).is_empty(), "{text}");
+        }
+        for text in ["There's going to be a quiz on Friday.", "We have a quiz next class.", "This will be on the quiz.", "Study for your quiz."] {
+            assert_eq!(find(&[line(text)]).len(), 1, "{text}");
+        }
+        // the day is a long way from the quiz in a line that runs on
+        let long = format!("so on Friday {} there will be one short quiz about it {}", "and then more ".repeat(12), "and so on ".repeat(12));
+        assert!(find(&[line(&long)])[0].said.contains("quiz"));
+    }
+
+    #[test]
+    fn exams_that_are_over_dont_count() {
+        for text in [
+            "That was on the last exam.",
+            "On the previous test, a lot of you dropped the negative.",
+            "I graded your exams last night.",
+            "A lot of you missed this on the last test.",
+            "The average on the exam was a 78.",
+        ] {
+            assert!(find(&[line(text)]).is_empty(), "{text}");
+        }
+        // could be about the next one, so it stays
+        for text in [
+            "This will be on the exam.",
+            "It was on the last exam and it'll be on this one.",
+            "This is like what was on your last exam.",
+            "The last exam was moved to Tuesday.",
+            "So start organizing those thoughts for getting ready for your last test.",
+            "And, in fact, our next exam is going to contain quite a bit of this information.",
+            "That was not on the exam.",
+            "What was on the exam?",
+        ] {
+            assert_eq!(find(&[line(text)]).len(), 1, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_line_you_said_isnt_about_the_exam_stays_out() {
+        let mut lines = vec![line("Our exam is Monday."), line("My roommate has an exam too."), line("Bring a pencil to the exam.")];
+        assert!(find(&lines)[0].said.contains("roommate"));
+        lines[1].not_exam = true;
+        assert!(!find(&lines)[0].said.contains("roommate"));
+        // the first one: the rest of what was said still counts
+        lines[0].not_exam = true;
+        assert_eq!(find(&lines)[0].first_line, 2);
+        lines[2].hidden = true;
+        assert!(find(&lines).is_empty());
+        // even one you added yourself before
+        let mut course = Course::default();
+        choose(&mut course, "l.wav", 0, Some(NEXT_EXAM.into()), true, false);
+        assert!(sorted_notes(&lines[..1], "l.wav", "2026-12-24", &course).is_empty());
     }
 
     #[test]

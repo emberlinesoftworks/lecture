@@ -917,6 +917,12 @@ fn hide_lines(app: tauri::AppHandle, path: String, first: usize, last: usize, hi
     lectures::set_hidden(&lecture_file(&app, &path)?, first, last, hidden)
 }
 
+// "Not about the exam" on a line, and taking it back
+#[tauri::command]
+fn set_not_exam(app: tauri::AppHandle, path: String, line: usize, not_exam: bool) -> Result<Transcript, String> {
+    lectures::set_not_exam(&lecture_file(&app, &path)?, line, not_exam)
+}
+
 // every fix that became this word was right
 #[tauri::command]
 fn keep_all_fixes(app: tauri::AppHandle, path: String, word: String) -> Result<Transcript, String> {
@@ -1384,6 +1390,7 @@ fn start(context: tauri::Context<tauri::Wry>, pro_features: Option<tauri::plugin
             fix_word,
             keep_all_fixes,
             hide_lines,
+            set_not_exam,
             math_view,
             exam_notes,
             course_exam_notes,

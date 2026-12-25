@@ -16,6 +16,7 @@ type Segment = {
   pause_before_ms: number;
   fixes?: WordFix[];
   hidden?: boolean;
+  not_exam?: boolean;
   unsure?: Unsure[];
 };
 
@@ -1461,7 +1462,17 @@ function openLineMenu(anchor: HTMLElement, index: number) {
       hideFrom(index, true);
     });
   }
-  if (lectureCourse) {
+  if (segments[index]?.not_exam) {
+    item("This is about the exam", () => {
+      closeFixPopup();
+      setNotExam(index, false);
+    });
+  } else if (shownExamNotes.some((note) => note.first_line === index)) {
+    item("Not about the exam", () => {
+      closeFixPopup();
+      setNotExam(index, true);
+    });
+  } else if (lectureCourse) {
     item("Add to exam notes", () => chooseExamFor(anchor, index));
   }
   if (proNames && currentPath && canMake(currentPath)) {
@@ -1519,6 +1530,21 @@ async function setHidden(first: number, last: number, hidden: boolean) {
     drawLines(await invoke<Transcript>("hide_lines", { path: currentPath, first, last, hidden }));
     transcriptList.scrollTop = scrolled;
     refreshLectureList();
+  } catch (error) {
+    statusText.textContent = String(error);
+  }
+}
+
+async function setNotExam(line: number, notExam: boolean) {
+  const path = currentPath;
+  const scrolled = transcriptList.scrollTop;
+  try {
+    const transcript = await invoke<Transcript>("set_not_exam", { path, line, notExam });
+    // you opened another lecture meanwhile
+    if (currentPath !== path) return;
+    drawLines(transcript);
+    transcriptList.scrollTop = scrolled;
+    await loadExamNotes(path);
   } catch (error) {
     statusText.textContent = String(error);
   }

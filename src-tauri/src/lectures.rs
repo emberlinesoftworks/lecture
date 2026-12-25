@@ -744,6 +744,15 @@ pub fn set_hidden(wav_path: &Path, first: usize, last: usize, hidden: bool) -> R
     Ok(transcript)
 }
 
+// you said a line isn't about the exam, or that it is after all
+pub fn set_not_exam(wav_path: &Path, line: usize, not_exam: bool) -> Result<Transcript, String> {
+    let mut transcript = load_transcript(wav_path)?;
+    transcript.lines.get_mut(line).ok_or("That line isn't in this lecture")?.not_exam = not_exam;
+    let json = serde_json::to_string_pretty(&transcript).map_err(|e| e.to_string())?;
+    write_safely(&wav_path.with_extension("json"), json)?;
+    Ok(transcript)
+}
+
 // export_markdown with math on writes spoken math the way it's written ("6 × sin²(0)")
 pub fn export_markdown(wav_path: &Path, title: &str, math: bool) -> Result<PathBuf, String> {
     let mut transcript = load_transcript(wav_path)?;
@@ -769,9 +778,9 @@ pub fn export_markdown(wav_path: &Path, title: &str, math: bool) -> Result<PathB
     if !notes.is_empty() {
         markdown.push_str("## About the exam\n\n");
         for note in &notes {
-            let said: Vec<&str> = transcript.lines[note.first_line..=note.last_line].iter().map(|line| line.text.as_str()).collect();
+            let said = crate::emphasis::said_in(&transcript.lines, note);
             let label = if note.not_on_exam { " (not on the exam)" } else { "" };
-            markdown.push_str(&format!("- **[{}]**{label} {}\n", format_time(transcript.lines[note.first_line].start_ms), said.join(" ")));
+            markdown.push_str(&format!("- **[{}]**{label} {}\n", format_time(transcript.lines[note.first_line].start_ms), said));
         }
         markdown.push('\n');
     }
@@ -1250,6 +1259,27 @@ mod tests {
         set_hidden(&wav, 0, 0, false).unwrap();
         assert_eq!(search(&folder, "game").len(), 1);
         assert!(set_hidden(&wav, 0, 5, true).is_err());
+        fs::remove_dir_all(folder).ok();
+    }
+
+    #[test]
+    fn not_about_the_exam_is_remembered() {
+        let folder = empty_folder("not-exam");
+        let wav = folder.join("lecture-1700000000.wav");
+        fs::write(&wav, b"").unwrap();
+        let transcript = Transcript { title: None, class_date: None, lines: vec![line(0, "My roommate has an exam.")], marks: Vec::new() };
+        fs::write(wav.with_extension("json"), serde_json::to_string(&transcript).unwrap()).unwrap();
+        let export = || fs::read_to_string(export_markdown(&wav, "Test", false).unwrap()).unwrap();
+        assert!(export().contains("## About the exam"));
+
+        set_not_exam(&wav, 0, true).unwrap();
+        assert!(load_transcript(&wav).unwrap().lines[0].not_exam);
+        // still in the transcript, just not in the list
+        assert!(!export().contains("## About the exam") && export().contains("roommate"));
+
+        set_not_exam(&wav, 0, false).unwrap();
+        assert!(export().contains("## About the exam"));
+        assert!(set_not_exam(&wav, 5, true).is_err());
         fs::remove_dir_all(folder).ok();
     }
 

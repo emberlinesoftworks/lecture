@@ -53,6 +53,9 @@ pub struct Segment {
     // can come back, but it's left out of the window, search, exports and playback
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    // it sounds like it's about the exam, and you said it isn't
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_exam: bool,
     // words whisper wasn't sure it heard right, so the window can point them out
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unsure: Vec<Unsure>,
