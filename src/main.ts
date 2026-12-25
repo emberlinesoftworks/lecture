@@ -41,7 +41,7 @@ type StoppedRecording = {
   transcript: Transcript | null;
 };
 
-// a course or a folder. path is like "Math 172" or "Math 172/Homework"
+// a course or a folder. path is like "Calculus 2" or "Calculus 2/Homework"
 type Place = { path: string; name: string; course: boolean };
 
 type LectureSummary = {
@@ -5926,14 +5926,14 @@ function saveClosedFolders() {
   }
 }
 
-// "Math 172 › Homework" for menus
+// "Calculus 2 › Homework" for menus
 function placeLabel(path: string) {
   return path.split("/").join(" › ");
 }
 
 // courses and folders go three deep at most: a course, its units, their sections (same as rust)
 const MOST_FOLDERS = 3;
-const TOO_DEEP = "Folders go three deep at most, like Math 172 › Unit 6 › 6.1";
+const TOO_DEEP = "Folders go three deep at most, like Calculus 2 › Unit 6 › 6.1";
 
 function parentOf(path: string): string | null {
   const cut = path.lastIndexOf("/");
@@ -5973,7 +5973,7 @@ const lectureLength = document.querySelector<HTMLElement>("#lecture-length")!;
 const examChip = document.querySelector<HTMLButtonElement>("#exam-chip")!;
 const markChip = document.querySelector<HTMLButtonElement>("#mark-chip")!;
 
-// "Math 172 › Unit 7 › 7.4" over the title. nothing for a lecture that isn't in a course or folder
+// "Calculus 2 › Unit 7 › 7.4" over the title. nothing for a lecture that isn't in a course or folder
 function showLectureWhere() {
   const place = currentPath ? placeOfLecture(currentPath) : null;
   lectureWhere.hidden = !place;
@@ -7610,7 +7610,7 @@ let openCourseName = "";
 let openCourseSettings: Course = { subject: null, words: [] };
 
 // which course a new recording goes into, remembered between launches
-// "Save to" follows whatever you're looking at: open a lecture in Math 172 (or its course page)
+// "Save to" follows whatever you're looking at: open a lecture in Calculus 2 (or its course page)
 // and new recordings go there too. you can still pick something else before recording
 // once you pick Save to yourself, it stays on your pick until it's used for a recording or an
 // import. before (Dec 5) opening a lecture in 6.1 quietly switched a 6.2 you'd just picked back
@@ -7622,11 +7622,11 @@ function setSaveTo(place: string | null) {
   recordInto.value = place && places.some((known) => known.path === place) ? place : "";
 }
 
-// the course or folder a lecture is in, from its path ("…/Math 172/Homework/lecture-1.wav")
+// the course or folder a lecture is in, from its path ("…/Calculus 2/Homework/lecture-1.wav")
 function placeOfLecture(path: string) {
   const folder = path.slice(0, path.lastIndexOf("/"));
   const matches = places.filter((place) => folder.endsWith(`/${place.path}`));
-  // the longest match, so a lecture in "Math 172/Homework" isn't put in "Math 172"
+  // the longest match, so a lecture in "Calculus 2/Homework" isn't put in "Calculus 2"
   return matches.sort((a, b) => b.path.length - a.path.length)[0]?.path ?? null;
 }
 
@@ -10597,9 +10597,9 @@ function lectureOnScreen() {
   return showing && currentPath ? allLectures.find((lecture) => lecture.path === currentPath) ?? null : null;
 }
 
-// the folder you meant: "Unit 7.1", "my math 172 folder, Unit 7.1", "7.1 in Math 172". by its
+// the folder you meant: "Unit 7.1", "my calculus 2 folder, Unit 7.1", "7.1 in Calculus 2". by its
 // name, and the folders it's in if you named them. close counts too when nothing's exact:
-// "unit 6.1" finds a folder called 6.1, "math172" finds Math 172
+// "unit 6.1" finds a folder called 6.1, "calculus2" finds Calculus 2
 function placesForTarget(target: string): Place[] {
   const clean = (words: string) =>
     plainWords(words)
@@ -10615,8 +10615,8 @@ function placesForTarget(target: string): Place[] {
     return strict ? plain === part : plain.replace(/\s+/g, "") === part.replace(/\s+/g, "") || loose(plain) === loose(part);
   };
   // the whole thing as one name first (a folder can have "in" or a comma in its name), then
-  // split into the folder and the ones it's in: "math 172, unit 7.1" names the folder last,
-  // "6.1 in math 172" first, so both ways round
+  // split into the folder and the ones it's in: "calculus 2, unit 7.1" names the folder last,
+  // "6.1 in calculus 2" first, so both ways round
   const split = whole.split(/\s*(?:,|›|>|\/|\bin\b|\binside\b|\bunder\b)\s*/).map(clean).filter(Boolean);
   for (const parts of [[whole], split, [...split].reverse()]) {
     for (const strict of [true, false]) {

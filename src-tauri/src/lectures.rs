@@ -26,7 +26,7 @@ pub struct Transcript {
 pub struct LectureSummary {
     pub path: String,
     pub title: Option<String>,
-    // the course or folder it's in ("Math 172/Homework"), none if it's loose
+    // the course or folder it's in ("Calculus 2/Homework"), none if it's loose
     pub folder: Option<String>,
     // when the class was: a date you set, or when it was recorded or added
     pub recorded_at: u64,
@@ -342,11 +342,11 @@ pub fn move_lecture(wav_path: &Path, to_folder: &Path) -> Result<PathBuf, String
 // both are real folders inside Documents/Lecture, so Finder shows the same thing the app does.
 // a course is a folder with a .course.json in it (its subject and words). courses only sit at
 // the top, and folders go three deep at most, like a course, its units and their sections
-// (Math 172/Unit 6/6.1)
+// (Calculus 2/Unit 6/6.1)
 
 #[derive(Serialize, Debug, PartialEq)]
 pub struct Place {
-    // "Math 172" or "Math 172/Homework"
+    // "Calculus 2" or "Calculus 2/Homework"
     pub path: String,
     pub name: String,
     pub course: bool,
@@ -429,7 +429,7 @@ pub fn list_places(root: &Path) -> Vec<Place> {
         .collect()
 }
 
-const TOO_DEEP: &str = "Folders go three deep at most, like Math 172 › Unit 6 › 6.1";
+const TOO_DEEP: &str = "Folders go three deep at most, like Calculus 2 › Unit 6 › 6.1";
 
 // folder names become real folders in Finder, so keep them to things Finder is happy with
 pub fn check_folder_name(name: &str) -> Result<String, String> {
@@ -446,7 +446,7 @@ pub fn check_folder_name(name: &str) -> Result<String, String> {
     Ok(name.to_string())
 }
 
-// a course or folder path like "Math 172/Unit 6/6.1", at most three deep
+// a course or folder path like "Calculus 2/Unit 6/6.1", at most three deep
 pub fn check_place(path: &str) -> Result<String, String> {
     let parts: Vec<&str> = path.split('/').collect();
     if parts.len() > MOST_FOLDERS {
@@ -543,8 +543,8 @@ pub fn rename_place(root: &Path, path: &str, new_name: &str) -> Result<String, S
 
 // moves a folder into a course or another folder (into: Some), or back out to the top (None).
 // returns its new path. courses stay at the top, and a folder goes in only if it and the folders
-// inside it still fit three deep (Unit 6 with its sections can go into Math 172, not into
-// Math 172/Homework). its lectures keep their order, the ones in its folders too
+// inside it still fit three deep (Unit 6 with its sections can go into Calculus 2, not into
+// Calculus 2/Homework). its lectures keep their order, the ones in its folders too
 pub fn move_place(root: &Path, path: &str, into: Option<&str>) -> Result<String, String> {
     let path = check_place(path)?;
     let name = path.rsplit('/').next().unwrap_or(&path).to_string();
@@ -796,7 +796,7 @@ pub fn export_markdown(wav_path: &Path, title: &str, math: bool) -> Result<PathB
 }
 
 // lectures sit in the Lecture folder, in a course or folder, or in a folder inside one
-// (Math 172/Homework/lecture-123.wav)
+// (Calculus 2/Homework/lecture-123.wav)
 fn lecture_files(root: &Path) -> Vec<PathBuf> {
     let mut files = recordings_in(root);
     for place in list_places(root) {
@@ -805,7 +805,7 @@ fn lecture_files(root: &Path) -> Vec<PathBuf> {
     files
 }
 
-// "Math 172/Homework" for a lecture in there, none if it's loose
+// "Calculus 2/Homework" for a lecture in there, none if it's loose
 fn place_of(root: &Path, wav_path: &Path) -> Option<String> {
     let relative = wav_path.parent()?.strip_prefix(root).ok()?;
     let parts: Vec<String> = relative.iter().map(|part| part.to_string_lossy().into_owned()).collect();
@@ -883,7 +883,7 @@ mod tests {
     #[test]
     fn slides_are_saved_moved_and_deleted_with_the_lecture() {
         let folder = std::env::temp_dir().join(format!("slides-test-{}", std::process::id()));
-        let other = folder.join("Math 172");
+        let other = folder.join("Calculus 2");
         fs::create_dir_all(&other).unwrap();
         let wav = folder.join("lecture-100.wav");
         fs::write(&wav, b"RIFF").unwrap();
@@ -910,14 +910,14 @@ mod tests {
     fn lectures_in_folders_show_up_with_their_folder() {
         let root = empty_folder("in-folders");
         save_lecture(&root, 100);
-        create_place(&root, None, "Math 172", false).unwrap();
-        save_lecture(&root.join("Math 172"), 200);
+        create_place(&root, None, "Calculus 2", false).unwrap();
+        save_lecture(&root.join("Calculus 2"), 200);
 
         let lectures = list_lectures(&root);
         assert_eq!(lectures.len(), 2);
-        assert_eq!(lectures[0].folder.as_deref(), Some("Math 172"));
+        assert_eq!(lectures[0].folder.as_deref(), Some("Calculus 2"));
         assert_eq!(lectures[1].folder, None);
-        assert_eq!(list_places(&root), [Place { path: "Math 172".into(), name: "Math 172".into(), course: false }]);
+        assert_eq!(list_places(&root), [Place { path: "Calculus 2".into(), name: "Calculus 2".into(), course: false }]);
     }
 
     #[test]
@@ -1003,31 +1003,31 @@ mod tests {
     #[test]
     fn courses_hold_folders_but_not_other_courses() {
         let root = empty_folder("places");
-        assert_eq!(create_place(&root, None, "Math 172", true).unwrap(), "Math 172");
-        assert_eq!(create_place(&root, Some("Math 172"), "Homework", false).unwrap(), "Math 172/Homework");
+        assert_eq!(create_place(&root, None, "Calculus 2", true).unwrap(), "Calculus 2");
+        assert_eq!(create_place(&root, Some("Calculus 2"), "Homework", false).unwrap(), "Calculus 2/Homework");
         create_place(&root, None, "Old notes", false).unwrap();
 
-        assert!(create_place(&root, Some("Math 172"), "Calc", true).is_err());
-        assert_eq!(create_place(&root, Some("Math 172/Homework"), "Week 1", false).unwrap(), "Math 172/Homework/Week 1");
-        assert!(create_place(&root, Some("Math 172/Homework/Week 1"), "Too deep", false).is_err());
+        assert!(create_place(&root, Some("Calculus 2"), "Calc", true).is_err());
+        assert_eq!(create_place(&root, Some("Calculus 2/Homework"), "Week 1", false).unwrap(), "Calculus 2/Homework/Week 1");
+        assert!(create_place(&root, Some("Calculus 2/Homework/Week 1"), "Too deep", false).is_err());
 
         let places = list_places(&root);
         let summary: Vec<(&str, bool)> = places.iter().map(|p| (p.path.as_str(), p.course)).collect();
         assert_eq!(
             summary,
-            [("Math 172", true), ("Math 172/Homework", false), ("Math 172/Homework/Week 1", false), ("Old notes", false)]
+            [("Calculus 2", true), ("Calculus 2/Homework", false), ("Calculus 2/Homework/Week 1", false), ("Old notes", false)]
         );
     }
 
     #[test]
     fn lectures_in_a_folder_inside_a_course_belong_to_the_course() {
         let root = empty_folder("course-inner");
-        create_place(&root, None, "Math 172", true).unwrap();
-        create_place(&root, Some("Math 172"), "Homework", false).unwrap();
-        let wav = save_lecture(&root.join("Math 172/Homework"), 100);
+        create_place(&root, None, "Calculus 2", true).unwrap();
+        create_place(&root, Some("Calculus 2"), "Homework", false).unwrap();
+        let wav = save_lecture(&root.join("Calculus 2/Homework"), 100);
 
-        assert_eq!(course_for(&wav), Some(root.join("Math 172")));
-        assert_eq!(list_lectures(&root)[0].folder.as_deref(), Some("Math 172/Homework"));
+        assert_eq!(course_for(&wav), Some(root.join("Calculus 2")));
+        assert_eq!(list_lectures(&root)[0].folder.as_deref(), Some("Calculus 2/Homework"));
         assert_eq!(course_for(&save_lecture(&root, 200)), None);
     }
 
@@ -1074,7 +1074,7 @@ mod tests {
         assert!(check_folder_name("  ").is_err());
         assert!(check_folder_name("a/b").is_err());
         assert!(check_folder_name(".hidden").is_err());
-        assert_eq!(check_folder_name("  Math 172 ").unwrap(), "Math 172");
+        assert_eq!(check_folder_name("  Calculus 2 ").unwrap(), "Calculus 2");
     }
 
     #[test]
@@ -1139,8 +1139,8 @@ mod tests {
     #[test]
     fn a_recording_cut_off_mid_class_comes_back_whole() {
         let folder = std::env::temp_dir().join(format!("lecture-test-leftover-{}", std::process::id()));
-        fs::create_dir_all(folder.join("Math 172")).unwrap();
-        let cut_off = folder.join("Math 172").join("lecture-1700000000.wav");
+        fs::create_dir_all(folder.join("Calculus 2")).unwrap();
+        let cut_off = folder.join("Calculus 2").join("lecture-1700000000.wav");
         cut_off_recording(&cut_off, 3);
         assert_eq!(audio_length_ms(&cut_off), Some(0));
         // one being recorded right now is left alone, and so is one with a transcript
@@ -1184,8 +1184,8 @@ mod tests {
     #[test]
     fn taken_times_cover_every_folder() {
         let folder = folder_with_lecture("taken");
-        fs::create_dir_all(folder.join("Math 172")).unwrap();
-        fs::write(folder.join("Math 172").join("lecture-1700000500.wav"), b"").unwrap();
+        fs::create_dir_all(folder.join("Calculus 2")).unwrap();
+        fs::write(folder.join("Calculus 2").join("lecture-1700000500.wav"), b"").unwrap();
         let taken = taken_times(&folder);
         assert!(taken.contains(&1_700_000_000));
         assert!(taken.contains(&1_700_000_500));
@@ -1292,30 +1292,30 @@ mod tests {
         let root = std::env::temp_dir().join(format!("lecture-move-place-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        create_place(&root, None, "Math 172", true).unwrap();
+        create_place(&root, None, "Calculus 2", true).unwrap();
         create_place(&root, None, "Unit 6", false).unwrap();
         fs::write(root.join("Unit 6/lecture-1.wav"), b"").unwrap();
         save_order(&root, Some("Unit 6"), vec!["lecture-1.wav".into()]).unwrap();
 
-        assert_eq!(move_place(&root, "Unit 6", Some("Math 172")).unwrap(), "Math 172/Unit 6");
-        assert!(root.join("Math 172/Unit 6/lecture-1.wav").exists());
-        assert_eq!(load_order(&root).get("Math 172/Unit 6"), Some(&vec!["lecture-1.wav".to_string()]));
+        assert_eq!(move_place(&root, "Unit 6", Some("Calculus 2")).unwrap(), "Calculus 2/Unit 6");
+        assert!(root.join("Calculus 2/Unit 6/lecture-1.wav").exists());
+        assert_eq!(load_order(&root).get("Calculus 2/Unit 6"), Some(&vec!["lecture-1.wav".to_string()]));
 
         // a course stays at the top, and nothing goes more than three deep
         create_place(&root, None, "Physics", true).unwrap();
-        assert!(move_place(&root, "Physics", Some("Math 172")).is_err());
+        assert!(move_place(&root, "Physics", Some("Calculus 2")).is_err());
         create_place(&root, None, "Old", false).unwrap();
         create_place(&root, Some("Old"), "Inside", false).unwrap();
-        assert!(move_place(&root, "Old", Some("Math 172/Unit 6")).is_err());
-        assert_eq!(move_place(&root, "Old/Inside", Some("Math 172/Unit 6")).unwrap(), "Math 172/Unit 6/Inside");
+        assert!(move_place(&root, "Old", Some("Calculus 2/Unit 6")).is_err());
+        assert_eq!(move_place(&root, "Old/Inside", Some("Calculus 2/Unit 6")).unwrap(), "Calculus 2/Unit 6/Inside");
 
         // a name already taken in there
         create_place(&root, None, "Homework", false).unwrap();
-        create_place(&root, Some("Math 172"), "Homework", false).unwrap();
-        assert!(move_place(&root, "Homework", Some("Math 172")).is_err());
+        create_place(&root, Some("Calculus 2"), "Homework", false).unwrap();
+        assert!(move_place(&root, "Homework", Some("Calculus 2")).is_err());
 
         // and back out to the top
-        assert_eq!(move_place(&root, "Math 172/Unit 6", None).unwrap(), "Unit 6");
+        assert_eq!(move_place(&root, "Calculus 2/Unit 6", None).unwrap(), "Unit 6");
         assert!(root.join("Unit 6/lecture-1.wav").exists());
         let _ = fs::remove_dir_all(&root);
     }
@@ -1325,7 +1325,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("lecture-units-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        create_place(&root, None, "Math 172", true).unwrap();
+        create_place(&root, None, "Calculus 2", true).unwrap();
         create_place(&root, None, "Unit 6", false).unwrap();
         create_place(&root, Some("Unit 6"), "6.1", false).unwrap();
         create_place(&root, Some("Unit 6"), "6.2", false).unwrap();
@@ -1333,33 +1333,33 @@ mod tests {
         save_order(&root, Some("Unit 6/6.1"), vec!["lecture-100.wav".into()]).unwrap();
 
         // the whole unit goes into the course, its sections and their order along with it
-        assert_eq!(move_place(&root, "Unit 6", Some("Math 172")).unwrap(), "Math 172/Unit 6");
-        let wav = root.join("Math 172/Unit 6/6.1/lecture-100.wav");
+        assert_eq!(move_place(&root, "Unit 6", Some("Calculus 2")).unwrap(), "Calculus 2/Unit 6");
+        let wav = root.join("Calculus 2/Unit 6/6.1/lecture-100.wav");
         assert!(wav.exists());
-        assert_eq!(load_order(&root).get("Math 172/Unit 6/6.1"), Some(&vec!["lecture-100.wav".to_string()]));
+        assert_eq!(load_order(&root).get("Calculus 2/Unit 6/6.1"), Some(&vec!["lecture-100.wav".to_string()]));
 
         // three folders down still belongs to the course
-        assert_eq!(course_for(&wav), Some(root.join("Math 172")));
-        assert_eq!(list_lectures(&root)[0].folder.as_deref(), Some("Math 172/Unit 6/6.1"));
-        assert_eq!(recordings_in_and_below(&root.join("Math 172")), vec![wav.clone()]);
+        assert_eq!(course_for(&wav), Some(root.join("Calculus 2")));
+        assert_eq!(list_lectures(&root)[0].folder.as_deref(), Some("Calculus 2/Unit 6/6.1"));
+        assert_eq!(recordings_in_and_below(&root.join("Calculus 2")), vec![wav.clone()]);
 
         // a unit with sections can't go into a folder that's already inside a course,
         // and nothing goes into one of its own folders
-        create_place(&root, Some("Math 172"), "Homework", false).unwrap();
-        assert!(move_place(&root, "Math 172/Unit 6", Some("Math 172/Homework")).is_err());
-        assert!(move_place(&root, "Math 172/Unit 6", Some("Math 172/Unit 6/6.2")).is_err());
-        assert!(root.join("Math 172/Unit 6/6.1/lecture-100.wav").exists());
+        create_place(&root, Some("Calculus 2"), "Homework", false).unwrap();
+        assert!(move_place(&root, "Calculus 2/Unit 6", Some("Calculus 2/Homework")).is_err());
+        assert!(move_place(&root, "Calculus 2/Unit 6", Some("Calculus 2/Unit 6/6.2")).is_err());
+        assert!(root.join("Calculus 2/Unit 6/6.1/lecture-100.wav").exists());
 
         // a section can move to another unit
-        create_place(&root, Some("Math 172"), "Unit 7", false).unwrap();
-        assert_eq!(move_place(&root, "Math 172/Unit 6/6.2", Some("Math 172/Unit 7")).unwrap(), "Math 172/Unit 7/6.2");
+        create_place(&root, Some("Calculus 2"), "Unit 7", false).unwrap();
+        assert_eq!(move_place(&root, "Calculus 2/Unit 6/6.2", Some("Calculus 2/Unit 7")).unwrap(), "Calculus 2/Unit 7/6.2");
 
         // deleting the unit moves its sections' lectures up into the course, nothing is lost
-        delete_place(&root, "Math 172/Unit 6").unwrap();
-        assert!(!root.join("Math 172/Unit 6").exists());
-        assert!(root.join("Math 172/lecture-100.wav").exists());
-        assert!(root.join("Math 172/lecture-100.json").exists());
-        assert!(!load_order(&root).keys().any(|key| key.starts_with("Math 172/Unit 6")));
+        delete_place(&root, "Calculus 2/Unit 6").unwrap();
+        assert!(!root.join("Calculus 2/Unit 6").exists());
+        assert!(root.join("Calculus 2/lecture-100.wav").exists());
+        assert!(root.join("Calculus 2/lecture-100.json").exists());
+        assert!(!load_order(&root).keys().any(|key| key.starts_with("Calculus 2/Unit 6")));
         let _ = fs::remove_dir_all(&root);
     }
 

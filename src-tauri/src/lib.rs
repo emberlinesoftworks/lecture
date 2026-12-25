@@ -90,7 +90,7 @@ fn lecture_folder(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 }
 
 // only touch files in the Lecture folder, whatever path the window sends
-// (lectures can be up to three folders down, like Lecture/Math 172/Unit 6/6.1/lecture-123.wav)
+// (lectures can be up to three folders down, like Lecture/Calculus 2/Unit 6/6.1/lecture-123.wav)
 fn lecture_file(app: &tauri::AppHandle, path: &str) -> Result<PathBuf, String> {
     let folder = lecture_folder(app)?;
     let path = PathBuf::from(path);
@@ -113,7 +113,7 @@ fn lecture_file(app: &tauri::AppHandle, path: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-// a course or folder inside the Lecture folder, like "Math 172/Homework".
+// a course or folder inside the Lecture folder, like "Calculus 2/Homework".
 // none means the Lecture folder itself
 fn lecture_subfolder(app: &tauri::AppHandle, place: Option<&str>) -> Result<PathBuf, String> {
     let root = lecture_folder(app)?;
@@ -1467,7 +1467,7 @@ mod slides_header_tests {
 
     #[test]
     fn decodes_the_lecture_header() {
-        assert_eq!(urlencoding_decode("%2FUsers%2Fme%2FMath%20172%2Flecture-1.wav"), "/Users/me/Math 172/lecture-1.wav");
+        assert_eq!(urlencoding_decode("%2FUsers%2Fme%2FCalculus%202%2Flecture-1.wav"), "/Users/me/Calculus 2/lecture-1.wav");
         assert_eq!(urlencoding_decode("caf%C3%A9"), "café");
         // a stray % or a bad pair is kept as it is
         assert_eq!(urlencoding_decode("100%"), "100%");

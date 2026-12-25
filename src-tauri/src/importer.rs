@@ -341,8 +341,8 @@ mod tests {
         // keeps getting louder and quieter, a different pattern for each "class")
         let talking = |pattern: &str| format!("aevalsrc='sin(300*2*PI*t)*abs(sin({pattern}*t)*sin(0.37*t))':s=44100:d=40");
         let picture = ["-f", "lavfi", "-i", "color=c=black:s=320x240:d=40"];
-        let class = folder.join("Math172 6.1.V1.mp4");
-        if let Some(original) = make(&folder, "Math172 6.1.V1.mp4", &[&picture[..], &["-f", "lavfi", "-i", &talking("1.3"), "-c:v", "libx264", "-c:a", "aac", "-shortest"]].concat()) {
+        let class = folder.join("Calculus2 6.1.V1.mp4");
+        if let Some(original) = make(&folder, "Calculus2 6.1.V1.mp4", &[&picture[..], &["-f", "lavfi", "-i", &talking("1.3"), "-c:v", "libx264", "-c:a", "aac", "-shortest"]].concat()) {
             let lectures_folder = folder.join("have");
             std::fs::create_dir_all(&lectures_folder).unwrap();
             let (imported, length_ms) = import_into(&original, &lectures_folder, &Default::default()).unwrap();
@@ -356,13 +356,13 @@ mod tests {
                 preview: String::new(),
                 mark_count: 0,
             }];
-            let copy = folder.join("math172_6.1.V1 copy.mp4");
+            let copy = folder.join("calculus2_6.1.V1 copy.mp4");
             std::fs::copy(&class, &copy).unwrap();
             assert!(already_have(&have, &copy).is_some(), "a renamed copy");
             if let Some(as_mp3) = make(&folder, "calc video.mp3", &["-i", class.to_str().unwrap(), "-vn", "-c:a", "libmp3lame"]) {
                 assert!(already_have(&have, &as_mp3).is_some(), "the same class as an mp3");
             }
-            if let Some(other) = make(&folder, "Math172 6.2.mp4", &[&picture[..], &["-f", "lavfi", "-i", &talking("2.9"), "-c:v", "libx264", "-c:a", "aac", "-shortest"]].concat()) {
+            if let Some(other) = make(&folder, "Calculus2 6.2.mp4", &[&picture[..], &["-f", "lavfi", "-i", &talking("2.9"), "-c:v", "libx264", "-c:a", "aac", "-shortest"]].concat()) {
                 assert!(already_have(&have, &other).is_none(), "a different class the same length");
             }
         }
