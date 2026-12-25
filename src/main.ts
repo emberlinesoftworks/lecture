@@ -2636,9 +2636,15 @@ async function loadNameSuggestions(lectures: LectureSummary[]) {
   showTitleSuggestion();
 }
 
+// the number is how much of the lecture it's read. writing comes after that and takes a while
+// too, so it says what it's doing then and doesn't sit at 100%
+function readingThen(progress: number, writing: string) {
+  return progress >= 1 ? writing : `Reading the lecture… ${Math.round(progress * 100)}%`;
+}
+
 function namingText(state: number | string) {
   if (typeof state === "string") return waitingFor[state] ?? "Will suggest a name soon";
-  return state > 0 ? `Suggesting a name… ${Math.round(state * 100)}%` : "Suggesting a name…";
+  return state > 0 ? readingThen(state, "Suggesting a name…") : "Suggesting a name…";
 }
 
 // "Suggesting a name…", or the suggestion with buttons to use or dismiss it.
@@ -3103,7 +3109,7 @@ function drawNotes() {
       typeof writing === "string"
         ? (waitingFor[writing] ?? "Will write notes soon").replace("suggest a name", "write notes")
         : writing > 0
-          ? `Writing notes… ${Math.round(writing * 100)}%`
+          ? readingThen(writing, "Writing notes…")
           : "Writing notes…";
     const path = currentPath;
     const style = noteStyle;
@@ -4011,7 +4017,7 @@ function drawCards() {
         typeof making === "string"
           ? (waitingFor[making] ?? "Will make flashcards soon").replace("suggest a name", "make flashcards")
           : making > 0
-            ? `Making flashcards… ${Math.round(making * 100)}%`
+            ? readingThen(making, "Making flashcards…")
             : "Making flashcards…";
       state.append(dot, words, cancelButton(() => cancelJob("cards", path)));
     } else if (!canMake(path)) {
@@ -4919,7 +4925,7 @@ function drawTestTab() {
       why
         ? why.replace("suggest a name", "get questions ready")
         : typeof making === "number" && making > 0
-          ? `Getting questions ready… ${Math.round(making * 100)}%`
+          ? readingThen(making, "Writing questions…")
           : "Getting questions ready… about a minute. You can keep studying.",
     );
     buttons.append(cancelButton(() => cancelJob("practice", path)));
@@ -5022,7 +5028,7 @@ function drawRailCards() {
         typeof making === "string"
           ? (waitingFor[making] ?? "Will make flashcards soon").replace("suggest a name", "make flashcards")
           : making > 0
-            ? `Making flashcards… ${Math.round(making * 100)}%`
+            ? readingThen(making, "Making flashcards…")
             : "Making flashcards…";
       state.append(dot, words, cancelButton(() => cancelJob("cards", path)));
     } else if (!canMake(path)) {
@@ -5384,7 +5390,7 @@ function noDeckList(lectures: LectureSummary[]) {
     words.append(makeText("span", "deck-name", lectureName(lecture)), when);
     if (making !== undefined) {
       when.classList.add("making");
-      when.textContent = typeof making === "number" && making > 0 ? `Making flashcards… ${Math.round(making * 100)}%` : "Making flashcards…";
+      when.textContent = typeof making === "number" && making > 0 ? readingThen(making, "Making flashcards…") : "Making flashcards…";
       item.append(words, cancelButton(() => cancelJob("cards", lecture.path)));
     } else if (!canMake(lecture.path)) {
       when.textContent = shortDate(lecture);
@@ -5419,7 +5425,7 @@ function buildDeck(lecture: LectureSummary, count: number, making: number | stri
   if (count > 0) {
     details.append(makeText("span", "deck-count", `${count} ${count === 1 ? "card" : "cards"}`));
   } else {
-    const words = typeof making === "number" && making > 0 ? `Making flashcards… ${Math.round(making * 100)}%` : "Making flashcards…";
+    const words = typeof making === "number" && making > 0 ? readingThen(making, "Making flashcards…") : "Making flashcards…";
     details.append(makeText("span", "deck-count making", words));
   }
   face.append(name, details);
@@ -7325,7 +7331,7 @@ function showTranscribing() {
   statusText.textContent = `${transcribingLabel}: ${formatTime(transcribingDoneMs)} of ${formatTime(transcribingTotalMs)}${cooling}`;
 }
 
-// a whole file takes short breaks when the Mac warms up (transcribe_file_gently in live.rs)
+// a whole file takes short breaks when the Mac warms up (transcribe_file in lib.rs)
 listen<boolean>("file-resting", (event) => {
   if (!transcribingLabel) return;
   coolingDown = event.payload;
@@ -9197,7 +9203,12 @@ function showTestReadiness() {
     if (!proNames) {
       label.textContent = "";
     } else if (making !== undefined) {
-      label.textContent = typeof making === "number" && making > 0 ? `Getting ready… ${Math.round(making * 100)}%` : "Getting ready…";
+      label.textContent =
+        typeof making === "string"
+          ? ({ checking: "Checking answers…", cooling: "Cooling down…" }[making] ?? "Getting ready…")
+          : making > 0
+            ? readingThen(making, "Writing questions…")
+            : "Getting ready…";
       label.classList.add("making");
     } else if (count === undefined || count === null) {
       label.textContent = practiceTrouble.get(path) ? "Couldn't make questions" : "Not ready yet";

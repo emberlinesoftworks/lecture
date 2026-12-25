@@ -82,12 +82,22 @@ pub struct WordFix {
 // tells the window how far into the recording whisper has gotten, in ms
 pub type ProgressReport = Arc<dyn Fn(i64) + Send + Sync>;
 
+// called after every bit of work whisper does, many times a second. it can wait in there to let
+// the mac cool down
+pub type Breather = Box<dyn Fn() + Send + Sync>;
+
 // transcribes a whole recording from its file. setting stop (Cancel) makes whisper give up
 // partway, and this returns an error
-pub fn transcribe(model_path: &Path, wav_path: &Path, on_progress: ProgressReport, stop: &'static AtomicBool) -> Result<Vec<Segment>, String> {
+pub fn transcribe(
+    model_path: &Path,
+    wav_path: &Path,
+    on_progress: ProgressReport,
+    breathe: Breather,
+    stop: &'static AtomicBool,
+) -> Result<Vec<Segment>, String> {
     let audio = load_audio(wav_path)?;
     let transcriber = Transcriber::load(model_path)?;
-    transcribe_audio(&transcriber.context, transcriber.voice_detector.as_ref(), &audio, Some(on_progress), Some(stop))
+    transcribe_audio(&transcriber.context, transcriber.voice_detector.as_ref(), &audio, Some(on_progress), Some((breathe, stop)))
 }
 
 // keeps the model loaded so it can transcribe piece after piece during a class
@@ -155,7 +165,7 @@ fn transcribe_audio(
     voice_detector: Option<&Mutex<WhisperVadContext>>,
     audio: &[f32],
     on_progress: Option<ProgressReport>,
-    stop: Option<&'static AtomicBool>,
+    between: Option<(Breather, &'static AtomicBool)>,
 ) -> Result<Vec<Segment>, String> {
     // cut long silences down before whisper sees the audio.
     // the times get mapped back to the real recording below
@@ -189,11 +199,16 @@ fn transcribe_audio(
         });
     }
 
-    // whisper asks before each piece of work whether to give up.
+    // whisper asks between pieces of work whether to give up, and that's where it rests too.
     // boxed on purpose: whisper-rs's abort trampoline only reads the closure right when its
     // type is Box<dyn FnMut() -> bool> (a plain closure gets read as the wrong type)
-    if let Some(stop) = stop {
-        let should_stop: Box<dyn FnMut() -> bool> = Box::new(move || stop.load(Ordering::SeqCst));
+    if let Some((breathe, stop)) = between {
+        let should_stop: Box<dyn FnMut() -> bool> = Box::new(move || {
+            if !stop.load(Ordering::SeqCst) {
+                breathe();
+            }
+            stop.load(Ordering::SeqCst)
+        });
         params.set_abort_callback_safe(should_stop);
     }
 

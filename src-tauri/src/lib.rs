@@ -430,15 +430,14 @@ fn transcribe_file(
     let resting_app = app.clone();
     let pacer = cooling::Pacer::new();
     // low priority like during class unless it's at full speed. the priority is this thread's,
-    // and it's set again at each progress report if full speed was switched
+    // and it's set again partway if full speed was switched
     let fast = std::sync::atomic::AtomicBool::new(FULL_SPEED.load(SeqCst));
     if fast.load(SeqCst) {
         cooling::hurry_up();
     } else {
         cooling::run_in_background();
     }
-    let paced: transcriber::ProgressReport = std::sync::Arc::new(move |done_ms| {
-        report(done_ms);
+    let breathe: transcriber::Breather = Box::new(move || {
         let full_speed = FULL_SPEED.load(SeqCst);
         if fast.swap(full_speed, SeqCst) != full_speed {
             if full_speed {
@@ -447,14 +446,12 @@ fn transcribe_file(
                 cooling::run_in_background();
             }
         }
-        if full_speed {
-            return;
-        }
-        pacer.pause_unless(&|| STOP_FILE.load(SeqCst) || FULL_SPEED.load(SeqCst), &|resting| {
+        // at full speed it skips every break, and takes the message away if there was one
+        pacer.breathe(&|| STOP_FILE.load(SeqCst) || FULL_SPEED.load(SeqCst), &|resting| {
             let _ = resting_app.emit("file-resting", resting);
         });
     });
-    let lines = transcriber::transcribe(model_path, wav_path, paced, &STOP_FILE);
+    let lines = transcriber::transcribe(model_path, wav_path, report, breathe, &STOP_FILE);
     // back to normal, since this thread gets reused
     cooling::hurry_up();
     if STOP_FILE.swap(false, std::sync::atomic::Ordering::SeqCst) {
